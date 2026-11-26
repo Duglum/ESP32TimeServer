@@ -3730,7 +3730,11 @@ static uint64_t compensate_basic_t3(uint64_t t3, bool ipv6, bool authenticated)
 // a transmit delay only while both agree. Not taken while the answer is not sent synchronised (before the first
 // synchronisation the two differed by -74 to +69 us: measured after a restart) and for TX_DELAY_OUTLIER_HOLD_US after
 // the servo counted a PPS outlier (after a flood of Saves answers were off by up to 46 us right after outliers while
-// the estimate stayed: measured). An estimate is kept while no sample is taken.
+// the estimate stayed: measured), and while the PTP mapping slews back after a holdover (ptp_relock_residual(): the
+// mapping keeps up to the step threshold of a residual that decays with a 16 s time constant, while the model clock is
+// back on the PPS at once and the answers are at stratum 1 again; the samples are shifted by the residual, and 4 of
+// them more than 2 us low would re-base the estimate down for 1024 answers: found by the independent check, read). An
+// estimate is kept while no sample is taken.
 static constexpr int64_t TX_DELAY_OUTLIER_HOLD_US = 60000000;
 
 __attribute__((noinline)) static void update_tx_delay_estimate(bool ipv6, bool authenticated, uint64_t software_t3, uint64_t hardware_t3,
@@ -3755,7 +3759,7 @@ __attribute__((noinline)) static void update_tx_delay_estimate(bool ipv6, bool a
         outliers_seen = outliers;
         usable_from_us = now_us + TX_DELAY_OUTLIER_HOLD_US;
     }
-    if (synchronised && now_us >= usable_from_us)
+    if (synchronised && now_us >= usable_from_us && s_ptp_relock_residual_ns.load(std::memory_order_relaxed) == 0)
     {
         tx_delay_rule_t &rule = s_tx_delay_rule[ipv6 ? 1 : 0][authenticated ? 1 : 0];
         tx_delay_rule_update(rule, static_cast<int32_t>(sample_ns));
