@@ -13146,14 +13146,18 @@ extern "C" void app_main()
 
     start_RGB_LED_LCD_and_Button_refresh();
 
+    // Before the Ethernet setup task, which starts the web admin page: the OTE service task restarts the device after
+    // an accepted firmware upload. It used to start after the wait for the network addresses (18 to 33 s after the
+    // reset on the test board; with IPv6 on and no routable IPv6 address, until the PPS is followed), and
+    // reset_ote_state() there cleared an upload accepted before: the answer said "restarts in 5 seconds", no restart.
+    setup_for_ote_updates();
+
     const bool ethernet_setup_started = start_ethernet_setup_task(xTaskGetCurrentTaskHandle());
 
     setup_the_gnss();
 
     if (ethernet_setup_started)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-    setup_for_ote_updates();
 
     setup_mdns();
 
