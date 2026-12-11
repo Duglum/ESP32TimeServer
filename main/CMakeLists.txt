@@ -18,6 +18,7 @@ set(MAIN_SOURCES
         "custom/ptp_auth.cpp"
         "custom/ntp_cache.c"
         "custom/nvs_blob.cpp"
+        "sys/alloc_failures.cpp"
         "sys/cjson_mem.cpp"
         "sys/mbedtls_mem.cpp"
         "sys/nvs_purge.cpp"
@@ -42,6 +43,7 @@ set(MAIN_SOURCES
         "web/web_settings.cpp"
         "web/web_tls.cpp"
         "web/web_tls_pair.cpp"
+        "web/web_tls_verdict.cpp"
 )
 
 set(MAIN_REQUIRES

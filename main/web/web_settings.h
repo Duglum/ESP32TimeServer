@@ -304,6 +304,8 @@ bool web_settings_get_saved(web_settings_t &out, bool *no_memory = nullptr);
 // defaults are in use with PTP, MQTT and OTE off and NTP answered as unsynchronised, web_settings_save() refuses
 // (ESP_ERR_INVALID_STATE), and the web page accepts no login. Until NVS is erased over USB.
 bool web_settings_saved_lost();
+// Of those: the set is stored but could not be read at this start (an NVS error), not lost; the next start reads it again
+bool web_settings_saved_unreadable();
 esp_err_t web_settings_save(const web_settings_t &in);
 esp_err_t web_settings_save_oneshot(const web_settings_t &in, bool network_confirm_required);
 

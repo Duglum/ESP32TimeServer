@@ -59,6 +59,7 @@
 #include "custom/tx_delay_rule.h"
 #include "sys/cjson_mem.h"
 #include "sys/heap_new.h"
+#include "sys/alloc_failures.h"
 #include "sys/mbedtls_mem.h"
 #include "sys/nvs_purge.h"
 #include "sys/nvs_state.h"
@@ -13125,6 +13126,10 @@ extern "C" void app_main()
     // The same for every block mbedTLS frees (sys/mbedtls_mem.h): a TLS record buffer can hold decrypted data that was
     // not read (a request the web server cuts off)
     mbedtls_mem_install();
+
+    // Every failed heap allocation counted (sys/alloc_failures.h): the start of the web server tells by it a stored TLS
+    // identity that could not be read or checked for lack of memory from one that is not valid
+    alloc_failures_install();
 
     // The settings of this boot (compiled defaults, NVS, one-shot set of the web admin) are needed by everything
     // below, the PPS pin included

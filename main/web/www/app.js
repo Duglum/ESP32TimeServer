@@ -216,6 +216,8 @@
       if (r.data.nvs_error) {
         notice.textContent = t('Stored data of the device cannot be read (NVS): logins are refused. Recovery: erase NVS over the USB port (see the README)') +
           '. ' + t('NVS error: {name}', { name: String(r.data.nvs_error) });
+      } else if (r.data.settings_unread) {
+        notice.textContent = t('The saved settings could not be read at this start (NVS): logins are refused. Restart the device; if this stays, see the README (Lost stored security data)');
       } else if (r.data.security_data_lost) {
         notice.textContent = t('Stored security data of the device was lost: logins are refused. Recovery: erase NVS over the USB port (see the README)');
       }

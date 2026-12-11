@@ -175,6 +175,8 @@ namespace
     // use with the time service closed (web_settings_load_boot), nothing is saved, no login is accepted. Until NVS is
     // erased over USB. Read by the NTP task for every request.
     std::atomic<bool> s_saved_lost{false};
+    // The saved set is stored but could not be read at this start (an NVS error): run as with it lost (s_saved_lost)
+    bool s_saved_unreadable = false;
     SemaphoreHandle_t s_mutex = nullptr;
 
     template <size_t N>
@@ -234,10 +236,13 @@ namespace
     // Reads a settings blob. Returns true if it exists, matches this firmware (or version 5 to 12) and passes the CRC.
     // *had_ote_fields (optional): the stored set still held the former OTE device name or password (zeroed in blob)
     // false: not stored, not usable, or not read for lack of memory (*no_memory = true: the set may be there, a
-    // later read may give it)
+    // later read may give it). *read_error (optional): the result of the NVS read (ESP_OK, ESP_ERR_NVS_NOT_FOUND, or
+    // an error with which the set may still be there)
     bool read_blob(nvs_handle_t handle, const char *key, settings_blob_t &blob, bool *had_ote_fields = nullptr,
-                   bool *no_memory = nullptr)
+                   bool *no_memory = nullptr, esp_err_t *read_error = nullptr)
     {
+        if (read_error != nullptr)
+            *read_error = ESP_OK;
         if (had_ote_fields != nullptr)
             *had_ote_fields = false;
         if (no_memory != nullptr)
@@ -254,6 +259,8 @@ namespace
         }
         size_t length = sizeof(settings_blob_t);
         const esp_err_t err = nvs_get_blob(handle, key, raw, &length);
+        if (read_error != nullptr)
+            *read_error = err;
         const bool readable = err == ESP_OK && length >= HEADER_SIZE + sizeof(uint32_t);
         // Only the header: a settings_blob_t or web_settings_t (about 1 kB each) must not be on the stack, this runs
         // in app_main (main task stack 3584 bytes)
@@ -289,6 +296,8 @@ namespace
         if (err == ESP_ERR_NVS_NOT_FOUND)
         {
         }
+        else if (err != ESP_OK)
+            ESP_LOGW(TAG, "Stored web settings '%s' could not be read (%s)", key, esp_err_to_name(err));
         else if (!readable || (length != sizeof(settings_blob_t) && length != HEADER_SIZE + SETTINGS_SIZE_5 + sizeof(uint32_t) &&
                                length != HEADER_SIZE + SETTINGS_SIZE_6 + sizeof(uint32_t) &&
                                length != HEADER_SIZE + SETTINGS_SIZE_7 + sizeof(uint32_t) &&
@@ -1068,7 +1077,8 @@ void web_settings_load_boot()
         char error[96] = "";
         bool had_ote_fields = false;
         bool no_memory = false;
-        const bool saved_read = read_blob(handle, NVS_KEY_SAVED, blob, &had_ote_fields, &no_memory);
+        esp_err_t read_err = ESP_OK;
+        const bool saved_read = read_blob(handle, NVS_KEY_SAVED, blob, &had_ote_fields, &no_memory, &read_err);
         // Without memory for reading it the defaults would be used for this start (network, login methods, RADIUS,
         // NTP and PTP keys, MQTT) and a later Save would store over the saved set: a restart instead (one that does
         // not keep a firmware still under test, so that a restart loop after an update ends in the previous firmware)
@@ -1077,6 +1087,17 @@ void web_settings_load_boot()
             ESP_LOGE(TAG, "The saved settings could not be read (out of memory): restart");
             nvs_close(handle);
             app_restart_not_kept("settings_no_memory");
+        }
+        // Stored (the size query found it) but not read: an NVS error, or the item gone between the two reads (ESP-IDF
+        // erases a blob whose data fails its CRC and then reports it missing). Taken for "not stored", the defaults
+        // would run with Save allowed and the TLS certificate stored for the default name, over what is stored: this
+        // start runs as with the set lost instead (nothing is saved). A restart is not made: an error that stays would
+        // repeat it at every start.
+        if (saved_found && !saved_read && read_err != ESP_OK)
+        {
+            ESP_LOGE(TAG, "The saved settings could not be read (%s): this start runs as with them lost", esp_err_to_name(read_err));
+            s_saved_lost = true;
+            s_saved_unreadable = true;
         }
         if (saved_read)
         {
@@ -1156,6 +1177,13 @@ void web_settings_load_boot()
             ESP_LOGE(TAG, "NVS cannot be used: the defaults are used with NTP answered as unsynchronised (stratum 16) and PTP, "
                           "MQTT and OTE off; nothing is saved, no login is accepted (README, Lost stored security data)");
         }
+        else if (s_saved_unreadable)
+        {
+            source = "defaults (the saved settings could not be read)";
+            ESP_LOGE(TAG, "The saved settings could not be read (NVS): the defaults are used with NTP answered as unsynchronised "
+                          "(stratum 16) and PTP, MQTT and OTE off; nothing is saved, no login is accepted. The next start "
+                          "reads them again (README, Lost stored security data)");
+        }
         else
         {
             source = "defaults (the saved settings were lost)";
@@ -1171,6 +1199,11 @@ void web_settings_load_boot()
 bool web_settings_saved_lost()
 {
     return s_saved_lost.load(std::memory_order_relaxed);
+}
+
+bool web_settings_saved_unreadable()
+{
+    return s_saved_unreadable; // set before the web server starts
 }
 
 const web_settings_t &web_settings_boot()

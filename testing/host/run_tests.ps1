@@ -79,6 +79,8 @@ $targets = [ordered]@{
         "$main\net\ip_text.cpp", "$main\core\json_tree.cpp", "$cjson\cJSON.c")
     # The stored form of the own web certificate and the NVS room check
     web_tls_pair_test = @("$here\web_tls_pair_test.cpp", "$main\web\web_tls_pair.cpp")
+    # When the stored self-signed identity is made anew: only on a positive verdict (key, certificate, pair check)
+    web_tls_verdict_test = @("$here\web_tls_verdict_test.cpp", "$main\web\web_tls_verdict.cpp")
     # An NVS blob written only when its bytes changed (ESP-IDF 6.1.1 compares a blob of several chunks wrongly)
     nvs_blob_test  = @("$here\nvs_blob_test.cpp", "$main\custom\nvs_blob.cpp")
     # No two NVS items of the firmware with the same 24-bit hash (ESP-IDF 6.1.1 Page::mLoadEntryTable(), corrected by the

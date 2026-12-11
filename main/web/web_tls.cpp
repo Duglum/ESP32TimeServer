@@ -6,6 +6,7 @@
 
 #include "web_tls.h"
 #include "web_tls_pair.h"
+#include "web_tls_verdict.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <initializer_list>
 
 #include "web_settings.h"
+#include "sys/alloc_failures.h"
 #include "sys/big_alloc.h"
 #include "sys/mbedtls_mem.h"
 #include "sys/nvs_state.h"
@@ -97,26 +99,45 @@ namespace
 
     // length: the bytes of data. On an error of the second read NVS may set the length to the stored size, which can
     // be more than was allocated (ESP-IDF 6.1.1 nvs_api.cpp 616-618): the size of the buffer is kept apart.
-    // no_memory (when given) is set when the item is stored but its buffer could not be allocated.
-    bool read_blob(nvs_handle_t handle, const char *key, uint8_t *&data, size_t &length, size_t max, bool *no_memory = nullptr)
+    // not_read (when given) is set when the item may be stored but was not read: its buffer could not be allocated, or
+    // NVS returned an error other than ESP_ERR_NVS_NOT_FOUND (for the second read: any error, the item was there).
+    // A missing item, an empty one or one larger than max leaves it as it is.
+    bool read_blob(nvs_handle_t handle, const char *key, uint8_t *&data, size_t &length, size_t max, bool *not_read = nullptr)
     {
         data = nullptr;
         length = 0;
         size_t size = 0;
-        if (nvs_get_blob(handle, key, nullptr, &size) != ESP_OK || size == 0 || size > max)
+        esp_err_t err = nvs_get_blob(handle, key, nullptr, &size);
+        if (err != ESP_OK || size == 0 || size > max)
+        {
+            if (not_read != nullptr && err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND)
+            {
+                ESP_LOGE(TAG, "NVS item %s could not be read (%s)", key, esp_err_to_name(err));
+                *not_read = true;
+            }
             return false;
+        }
         uint8_t *buffer = static_cast<uint8_t *>(alloc_prefer_psram(size));
         if (buffer == nullptr)
         {
-            if (no_memory != nullptr)
-                *no_memory = true; // stored, but not read
+            if (not_read != nullptr)
+            {
+                ESP_LOGE(TAG, "NVS item %s could not be read (out of memory)", key);
+                *not_read = true; // stored, but not read
+            }
             return false;
         }
         size_t read = size;
-        if (nvs_get_blob(handle, key, buffer, &read) != ESP_OK || read != size)
+        err = nvs_get_blob(handle, key, buffer, &read);
+        if (err != ESP_OK || read != size)
         {
             mbedtls_platform_zeroize(buffer, size);
             free(buffer);
+            if (not_read != nullptr)
+            {
+                ESP_LOGE(TAG, "NVS item %s could not be read (%s)", key, esp_err_to_name(err != ESP_OK ? err : ESP_ERR_INVALID_SIZE));
+                *not_read = true;
+            }
             return false;
         }
         data = buffer;
@@ -472,36 +493,56 @@ namespace
         return days_from_civil(t.year, t.mon, t.day) * 86400 + t.hour * 3600 + t.min * 60 + t.sec;
     }
 
-    // The private key belongs to the public key of the certificate: a signature over a random hash made with it is
-    // verified with the certificate's key. mbedtls_pk_check_pair() alone is not used: it compares the exported public
-    // keys byte for byte and refused matching RSA 2048 pairs on the device (board test 1.13); its result is logged.
-    // no_memory (when given) is set when the check could not be made for lack of memory: its signature buffer, or a
-    // failed allocation of mbedTLS during the signature or its check (sys/mbedtls_mem.h)
-    bool key_belongs(mbedtls_pk_context &pub, mbedtls_pk_context &prv, bool *no_memory = nullptr)
+    static_assert(PSA_ERROR_INVALID_SIGNATURE == WEB_TLS_SIGNATURE_INVALID, "web_tls_verdict.h");
+    static_assert(PSA_ERROR_INSUFFICIENT_MEMORY == WEB_TLS_NO_MEMORY, "web_tls_verdict.h");
+
+    // The allocations that failed so far, of mbedTLS's allocator and of the whole heap: mbedTLS's own count misses the
+    // mutexes it creates during a signature (pthread_mutex_init(), xQueueCreateMutex()), sys/alloc_failures.h
+    unsigned failed_allocations()
+    {
+        return mbedtls_mem_failures() + alloc_failures();
+    }
+
+    // Whether the private key belongs to the public key of the certificate (web_tls_verdict.h): a signature over a
+    // random hash made with it is verified with the certificate's key, and when that refuses it, with the private
+    // key's own public key. mbedtls_pk_check_pair() alone is not used: it compares the exported public keys byte for
+    // byte and refused matching RSA 2048 pairs on the device (board test 1.13); its result is logged.
+    web_tls_pair_t pair_verdict(mbedtls_pk_context &pub, mbedtls_pk_context &prv)
     {
         uint8_t hash[32];
         esp_fill_random(hash, sizeof(hash));
         uint8_t *signature = static_cast<uint8_t *>(alloc_prefer_psram(MBEDTLS_PK_SIGNATURE_MAX_SIZE));
         if (signature == nullptr)
         {
-            if (no_memory != nullptr)
-                *no_memory = true;
-            return false;
+            ESP_LOGI(TAG, "Signature check of the key not made (out of memory)");
+            return web_tls_pair_verdict(false, 0, 0, 0, true);
         }
         size_t length = 0;
-        const unsigned failures = mbedtls_mem_failures();
-        int ret = mbedtls_pk_sign(&prv, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, MBEDTLS_PK_SIGNATURE_MAX_SIZE, &length);
-        if (ret == 0)
-            ret = mbedtls_pk_verify(&pub, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, length);
+        const unsigned failures = failed_allocations();
+        const int sign = mbedtls_pk_sign(&prv, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, MBEDTLS_PK_SIGNATURE_MAX_SIZE, &length);
+        int cert = PSA_ERROR_GENERIC_ERROR; // not verified
+        int own = PSA_ERROR_GENERIC_ERROR;
+        if (sign == 0)
+            cert = mbedtls_pk_verify(&pub, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, length);
+        if (sign == 0 && cert != 0)
+            own = mbedtls_pk_verify(&prv, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, length);
         free(signature);
-        if (no_memory != nullptr && (ret == PSA_ERROR_INSUFFICIENT_MEMORY || mbedtls_mem_failures() != failures))
-            *no_memory = true;
+        const web_tls_pair_t verdict = web_tls_pair_verdict(true, sign, own, cert, failed_allocations() != failures);
+        const int ret = sign != 0 ? sign : cert;
         const int pair = mbedtls_pk_check_pair(&pub, &prv);
         if (ret == 0 && pair != 0)
             ESP_LOGI(TAG, "mbedtls_pk_check_pair refused the pair (-0x%04x), the signature check accepts it", static_cast<unsigned>(-pair));
+        else if (ret != 0 && sign == 0)
+            ESP_LOGI(TAG, "Signature check of the key failed (-0x%04x; with the key's own public key: -0x%04x)", static_cast<unsigned>(ret < 0 ? -ret : ret),
+                     static_cast<unsigned>(own < 0 ? -own : own));
         else if (ret != 0)
-            ESP_LOGI(TAG, "Signature check of the key failed (-0x%04x)", static_cast<unsigned>(ret < 0 ? -ret : ret));
-        return ret == 0;
+            ESP_LOGI(TAG, "Signature check of the key failed (signature: -0x%04x)", static_cast<unsigned>(ret < 0 ? -ret : ret));
+        return verdict;
+    }
+
+    bool key_belongs(mbedtls_pk_context &pub, mbedtls_pk_context &prv)
+    {
+        return pair_verdict(pub, prv) == web_tls_pair_t::belongs;
     }
 
     // The TLS 1.3 Certificate message the web server sends with this chain, as ssl_tls13_write_certificate_body() of
@@ -708,27 +749,39 @@ namespace
         return static_cast<size_t>(ret);
     }
 
-    // The stored self-signed certificate (s_self_cert) parses and belongs to the key pk
-    bool self_cert_belongs(mbedtls_pk_context &pk)
+    // The stored self-signed certificate (s_self_cert) is positively not the one of the key pk: it does not parse as a
+    // certificate, or its key refuses a signature of pk that pk's own public key accepts (web_tls_verdict.h). Anything
+    // short of that (no memory, a failed lock or signature, a failed allocation meanwhile in any task): not checked,
+    // the certificate is used as stored (one issued again would have another fingerprint).
+    bool self_cert_other(mbedtls_pk_context &pk)
     {
         mbedtls_x509_crt *crt = static_cast<mbedtls_x509_crt *>(calloc(1, sizeof(mbedtls_x509_crt))); // not on the stack
         if (crt == nullptr)
-            return true; // not checked: the certificate is used as before
-        mbedtls_x509_crt_init(crt);
-        // Without memory for the parse or for the check of the pair: not checked either (a certificate issued again
-        // would have another fingerprint). mbedTLS does not always say so by its error code: a failed allocation of
-        // mbedTLS during the check counts too (sys/mbedtls_mem.h)
-        const unsigned failures = mbedtls_mem_failures();
-        const int parsed = mbedtls_x509_crt_parse_der(crt, s_self_cert, s_self_cert_length);
-        bool no_memory = parsed == PSA_ERROR_INSUFFICIENT_MEMORY;
-        bool ok = no_memory || (parsed == 0 && (key_belongs(crt->pk, pk, &no_memory) || no_memory));
-        if (mbedtls_mem_failures() != failures)
-            no_memory = ok = true;
-        if (no_memory)
+        {
             ESP_LOGW(TAG, "The stored self-signed certificate could not be checked (out of memory): it is used unchecked");
+            return false;
+        }
+        mbedtls_x509_crt_init(crt);
+        const unsigned failures = failed_allocations();
+        const int parsed = mbedtls_x509_crt_parse_der(crt, s_self_cert, s_self_cert_length);
+        const web_tls_parse_t parse = web_tls_parse_verdict(parsed, failed_allocations() != failures);
+        const web_tls_pair_t pair = parse == web_tls_parse_t::ok ? pair_verdict(crt->pk, pk) : web_tls_pair_t::not_checked;
         mbedtls_x509_crt_free(crt);
         free(crt);
-        return ok;
+        if (parse == web_tls_parse_t::invalid)
+        {
+            ESP_LOGW(TAG, "The stored self-signed certificate does not parse (-0x%04x): it is issued again", static_cast<unsigned>(-parsed));
+            return true;
+        }
+        if (pair == web_tls_pair_t::other_key)
+        {
+            ESP_LOGW(TAG, "The stored self-signed certificate does not belong to the stored key: it is issued again");
+            return true;
+        }
+        if (pair != web_tls_pair_t::belongs)
+            ESP_LOGW(TAG, "The stored self-signed certificate could not be checked (%s): it is used unchecked",
+                     parse == web_tls_parse_t::not_read ? "out of memory" : "no verdict of the signature check");
+        return false;
     }
 
     // The self-signed identity: loaded, or created when missing or issued for another name. Without NVS (nvs false,
@@ -737,27 +790,37 @@ namespace
     {
         char stored_name[256] = "";
         size_t name_length = sizeof(stored_name);
-        const bool have_name = nvs && nvs_get_str(handle, NVS_KEY_NAME, stored_name, &name_length) == ESP_OK;
-        bool no_memory = false;
-        const bool have_key = nvs && read_blob(handle, NVS_KEY_KEY, s_self_key, s_self_key_length, MAX_DER, &no_memory);
-        const bool have_cert = nvs && read_blob(handle, NVS_KEY_CERT, s_self_cert, s_self_cert_length, MAX_DER, &no_memory);
+        const esp_err_t name_err = nvs ? nvs_get_str(handle, NVS_KEY_NAME, stored_name, &name_length) : ESP_ERR_NVS_NOT_FOUND;
+        // Missing, or longer than any name (an FQDN has at most 253 characters): another name. Any other error: the name
+        // is not known, and the stored certificate is used as it is (not issued again for that)
+        const bool name_unknown = name_err != ESP_OK && name_err != ESP_ERR_NVS_NOT_FOUND && name_err != ESP_ERR_NVS_INVALID_LENGTH;
+        if (name_unknown)
+            ESP_LOGW(TAG, "NVS item %s could not be read (%s): the stored certificate is used for whatever name it has", NVS_KEY_NAME, esp_err_to_name(name_err));
+        const bool have_name = name_err == ESP_OK || name_unknown;
+        bool not_read = false;
+        const bool have_key = nvs && read_blob(handle, NVS_KEY_KEY, s_self_key, s_self_key_length, MAX_DER, &not_read);
+        const bool have_cert = nvs && read_blob(handle, NVS_KEY_CERT, s_self_cert, s_self_cert_length, MAX_DER, &not_read);
 
         mbedtls_pk_context pk;
         mbedtls_pk_init(&pk);
-        const unsigned failures = mbedtls_mem_failures();
+        const unsigned failures = failed_allocations();
         const int parsed = have_key ? mbedtls_pk_parse_key(&pk, s_self_key, s_self_key_length, nullptr, 0) : -1;
-        // MBEDTLS_ERR_PK_ALLOC_FAILED is PSA_ERROR_INSUFFICIENT_MEMORY in this mbedTLS; a failed allocation inside the
-        // parse can also end in an error of the key format: a failed allocation of mbedTLS during it counts as well
-        if (parsed == PSA_ERROR_INSUFFICIENT_MEMORY || mbedtls_mem_failures() != failures)
-            no_memory = true;
-        const bool key_ok = parsed == 0;
-        // A stored key or certificate that could not be read or parsed for lack of memory is not made anew: a new one
-        // would be stored over it, with a new fingerprint that every browser would have to accept again. No identity
-        // at this start then: no settings page until the next start (as without the namespace). NTP, PTP and the GNSS
-        // discipline do not use it and run.
-        if (no_memory)
+        // The parse of a DER key returns the same code for every failure (web_tls_verdict.h): a failed allocation in any
+        // task while it ran means "not read"
+        const web_tls_parse_t key = have_key ? web_tls_parse_verdict(parsed, failed_allocations() != failures) : web_tls_parse_t::invalid;
+        if (key == web_tls_parse_t::not_read)
         {
-            ESP_LOGE(TAG, "The self-signed key or certificate could not be read (out of memory): none is made at this start");
+            ESP_LOGE(TAG, "The stored self-signed key could not be parsed (-0x%04x, an allocation failed meanwhile)", static_cast<unsigned>(-parsed));
+            not_read = true;
+        }
+        const bool key_ok = key == web_tls_parse_t::ok;
+        // A stored key or certificate that could not be read or parsed (lack of memory, an NVS error) is not made anew:
+        // a new one would be stored over it, with a new fingerprint that every browser would have to accept again. No
+        // identity at this start then: no settings page until the next start (as without the namespace). NTP, PTP and
+        // the GNSS discipline do not use it and run.
+        if (not_read)
+        {
+            ESP_LOGE(TAG, "The self-signed key or certificate could not be read: none is made at this start");
             mbedtls_pk_free(&pk);
             free_data_secret(s_self_key, s_self_key_length); // not used at this start
             s_self_key_length = 0;
@@ -770,11 +833,8 @@ namespace
         // Key, certificate and name are three writes: a new key (made when the stored one was missing or unreadable)
         // whose certificate write then failed or was cut off leaves the certificate of the former key, and with that
         // pair every TLS handshake fails. Such a certificate is issued again for the stored key.
-        if (ok && !self_cert_belongs(pk))
-        {
-            ESP_LOGW(TAG, "The stored self-signed certificate does not belong to the stored key: it is issued again");
+        if (ok && self_cert_other(pk))
             ok = false;
-        }
 
         if (!ok)
         {
@@ -850,7 +910,13 @@ namespace
 bool web_tls_load_or_create(const char *fqdn, web_tls_identity_t &identity)
 {
     identity = web_tls_identity_t{};
-    psa_crypto_init();
+    // ESP-IDF initialised PSA Crypto before app_main(); should it not be, no key could be parsed or made
+    const psa_status_t psa = psa_crypto_init();
+    if (psa != PSA_SUCCESS)
+    {
+        ESP_LOGE(TAG, "PSA Crypto could not be initialised (%d): no TLS identity at this start", static_cast<int>(psa));
+        return false;
+    }
 
     if (!nvs_state_usable())
     {

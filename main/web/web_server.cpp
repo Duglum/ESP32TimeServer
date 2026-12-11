@@ -1821,6 +1821,19 @@ namespace
     // Stored security data lost (NVS, see sys/record_mark.h): the answer of a refused login, the same for every case.
     // Not counted by the throttling (no secret is checked).
     constexpr char LOST_DATA_MESSAGE[] = "Stored security data of the device was lost: logins are refused. Recovery: erase NVS over the USB port (see the README)";
+    // Only the saved settings, and they are not lost but could not be read at this start (web_settings_saved_unreadable):
+    // erasing NVS would lose them, a restart reads them again
+    constexpr char UNREAD_DATA_MESSAGE[] = "The saved settings could not be read at this start (NVS): logins are refused. Restart the device; if this stays, see the README (Lost stored security data)";
+
+    bool settings_unread_only()
+    {
+        return web_settings_saved_unreadable() && !web_auth_password_lost() && !web_auth_allow_list_lost() && totp_store_lost_count() == 0;
+    }
+
+    const char *lost_message()
+    {
+        return settings_unread_only() ? UNREAD_DATA_MESSAGE : LOST_DATA_MESSAGE;
+    }
 
     // NVS cannot be used at this start (sys/nvs_state.h): nothing stored can be read, so every login is refused as with
     // lost data, before any password check. Not counted by the throttling.
@@ -1838,7 +1851,7 @@ namespace
         char address[INET6_ADDRSTRLEN];
         format_address(peer, address, sizeof(address));
         ESP_LOGW(TAG, "Web admin: login from %s (user '%s') refused: %s was lost (NVS)", address, user, what);
-        return send_error(req, "403 Forbidden", LOST_DATA_MESSAGE);
+        return send_error(req, "403 Forbidden", lost_message());
     }
 
     esp_err_t login_nvs_unusable(httpd_req_t *req, const struct sockaddr_storage &peer, const char *user)
@@ -2844,7 +2857,7 @@ namespace
             if (web_settings_saved_lost() || web_auth_password_lost())
             {
                 // Logins are refused (the saved login methods or the password were lost): a scripted upload too
-                send_error(req, "403 Forbidden", LOST_DATA_MESSAGE);
+                send_error(req, "403 Forbidden", lost_message());
                 return ESP_FAIL;
             }
             const uint32_t wait_s = web_auth_login_wait_seconds(peer);
@@ -3391,6 +3404,8 @@ namespace
         // Only in that state (the answer is as before otherwise): stored security data was lost, logins are refused
         if (security_data_lost())
             cJSON_AddBoolToObject(root, "security_data_lost", true);
+        if (nvs_state_usable() && settings_unread_only())
+            cJSON_AddBoolToObject(root, "settings_unread", true);
         if (!nvs_state_usable())
             cJSON_AddStringToObject(root, "nvs_error", esp_err_to_name(nvs_state_error()));
         return send_json(req, "200 OK", root);
