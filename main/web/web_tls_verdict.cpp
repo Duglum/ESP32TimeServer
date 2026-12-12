@@ -5,6 +5,8 @@
 
 #include "web_tls_verdict.h"
 
+#include <cstring>
+
 web_tls_parse_t web_tls_parse_verdict(int ret, bool failed_allocation)
 {
     if (ret == 0)
@@ -25,4 +27,13 @@ web_tls_pair_t web_tls_pair_verdict(bool buffer, int sign, int own, int cert, bo
     if (cert == WEB_TLS_SIGNATURE_INVALID && own == 0 && !failed_allocation)
         return web_tls_pair_t::other_key;
     return web_tls_pair_t::not_checked;
+}
+
+web_tls_name_t web_tls_name_verdict(int err, const char *stored, const char *fqdn)
+{
+    if (err == 0)
+        return strcmp(stored, fqdn) == 0 ? web_tls_name_t::same : web_tls_name_t::other;
+    if (err == WEB_TLS_NVS_NOT_FOUND || err == WEB_TLS_NVS_INVALID_LENGTH)
+        return web_tls_name_t::other;
+    return web_tls_name_t::unknown;
 }

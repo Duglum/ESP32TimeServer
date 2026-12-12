@@ -43,3 +43,19 @@ enum class web_tls_pair_t : uint8_t
 // cert: mbedtls_pk_verify() with the certificate's key (not called: pass a value other than 0 and
 // WEB_TLS_SIGNATURE_INVALID). failed_allocation: as above, while the three ran.
 web_tls_pair_t web_tls_pair_verdict(bool buffer, int sign, int own, int cert, bool failed_allocation);
+
+// ESP_ERR_NVS_NOT_FOUND and ESP_ERR_NVS_INVALID_LENGTH of ESP-IDF 6.1.1 (web_tls.cpp checks the values)
+constexpr int WEB_TLS_NVS_NOT_FOUND = 0x1102;
+constexpr int WEB_TLS_NVS_INVALID_LENGTH = 0x110c;
+
+// The name the stored certificate was issued for, against the FQDN of this start.
+enum class web_tls_name_t : uint8_t
+{
+    same,   // read, and the FQDN of this start
+    other,  // read and another name, missing, or longer than any FQDN: the certificate is issued again for the FQDN
+    unknown // an NVS error: the name is not known, the stored certificate is used for whatever name it has (it is
+            // still checked against the key)
+};
+
+// err: the result of nvs_get_str() of the name; stored: what it read (used only when err is 0).
+web_tls_name_t web_tls_name_verdict(int err, const char *stored, const char *fqdn);

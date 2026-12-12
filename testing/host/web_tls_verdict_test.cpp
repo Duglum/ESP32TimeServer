@@ -19,6 +19,29 @@ namespace
         CHECK(WEB_TLS_SIGNATURE_INVALID == -149);
         CHECK(WEB_TLS_NO_MEMORY == -141);
         CHECK(-0x8d == WEB_TLS_NO_MEMORY);
+        CHECK(WEB_TLS_NVS_NOT_FOUND == 0x1100 + 0x02);
+        CHECK(WEB_TLS_NVS_INVALID_LENGTH == 0x1100 + 0x0c);
+    }
+
+    void test_name()
+    {
+        constexpr int ESP_FAIL_CODE = -1;
+        constexpr int NVS_INVALID_HANDLE = 0x1100 + 0x07; // ESP_ERR_NVS_INVALID_HANDLE
+        constexpr int NO_MEM = 0x101;                     // ESP_ERR_NO_MEM
+        // Read: the same name or another one
+        CHECK(web_tls_name_verdict(0, "esp32timeserver.test", "esp32timeserver.test") == web_tls_name_t::same);
+        CHECK(web_tls_name_verdict(0, "esp32timeserver.test", "ESP32TimeServer") == web_tls_name_t::other);
+        CHECK(web_tls_name_verdict(0, "", "esp32timeserver.test") == web_tls_name_t::other);
+        // Missing, or longer than any FQDN: another name (issued again)
+        CHECK(web_tls_name_verdict(WEB_TLS_NVS_NOT_FOUND, "", "esp32timeserver.test") == web_tls_name_t::other);
+        CHECK(web_tls_name_verdict(WEB_TLS_NVS_INVALID_LENGTH, "", "esp32timeserver.test") == web_tls_name_t::other);
+        // F1 of the check of 2fc2e99: an NVS error leaves the buffer empty; the name is unknown, never "another name"
+        // (before, the empty buffer was compared and the certificate issued again and stored)
+        for (int code : {ESP_FAIL_CODE, NVS_INVALID_HANDLE, NO_MEM})
+        {
+            CHECK(web_tls_name_verdict(code, "", "esp32timeserver.test") == web_tls_name_t::unknown);
+            CHECK(web_tls_name_verdict(code, "esp32timeserver.test", "esp32timeserver.test") == web_tls_name_t::unknown);
+        }
     }
 
     void test_parse()
@@ -73,6 +96,7 @@ void run_tests()
     test_constants();
     test_parse();
     test_pair();
+    test_name();
 }
 
 void fuzz_one(const uint8_t *data, size_t size)
@@ -92,4 +116,11 @@ void fuzz_one(const uint8_t *data, size_t size)
     const web_tls_parse_t parse = web_tls_parse_verdict(v[0], failed);
     if (parse == web_tls_parse_t::invalid)
         CHECK(v[0] != 0 && !failed && v[0] != WEB_TLS_NO_MEMORY);
+    // The name: another name only when read and different, or missing / too long; never on another error
+    const char stored[] = {static_cast<char>(data[12] & 0x7f), 0};
+    const web_tls_name_t name = web_tls_name_verdict(v[1], stored, "a");
+    if (name == web_tls_name_t::other)
+        CHECK((v[1] == 0 && stored[0] != 'a') || v[1] == WEB_TLS_NVS_NOT_FOUND || v[1] == WEB_TLS_NVS_INVALID_LENGTH);
+    if (name == web_tls_name_t::unknown)
+        CHECK(v[1] != 0 && v[1] != WEB_TLS_NVS_NOT_FOUND && v[1] != WEB_TLS_NVS_INVALID_LENGTH);
 }

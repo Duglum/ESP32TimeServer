@@ -495,6 +495,8 @@ namespace
 
     static_assert(PSA_ERROR_INVALID_SIGNATURE == WEB_TLS_SIGNATURE_INVALID, "web_tls_verdict.h");
     static_assert(PSA_ERROR_INSUFFICIENT_MEMORY == WEB_TLS_NO_MEMORY, "web_tls_verdict.h");
+    static_assert(ESP_ERR_NVS_NOT_FOUND == WEB_TLS_NVS_NOT_FOUND, "web_tls_verdict.h");
+    static_assert(ESP_ERR_NVS_INVALID_LENGTH == WEB_TLS_NVS_INVALID_LENGTH, "web_tls_verdict.h");
 
     // The allocations that failed so far, of mbedTLS's allocator and of the whole heap: mbedTLS's own count misses the
     // mutexes it creates during a signature (pthread_mutex_init(), xQueueCreateMutex()), sys/alloc_failures.h
@@ -792,11 +794,10 @@ namespace
         size_t name_length = sizeof(stored_name);
         const esp_err_t name_err = nvs ? nvs_get_str(handle, NVS_KEY_NAME, stored_name, &name_length) : ESP_ERR_NVS_NOT_FOUND;
         // Missing, or longer than any name (an FQDN has at most 253 characters): another name. Any other error: the name
-        // is not known, and the stored certificate is used as it is (not issued again for that)
-        const bool name_unknown = name_err != ESP_OK && name_err != ESP_ERR_NVS_NOT_FOUND && name_err != ESP_ERR_NVS_INVALID_LENGTH;
-        if (name_unknown)
+        // is not known, and the stored certificate is used as it is (not issued again for that; web_tls_verdict.h)
+        const web_tls_name_t name = web_tls_name_verdict(name_err, stored_name, fqdn);
+        if (name == web_tls_name_t::unknown)
             ESP_LOGW(TAG, "NVS item %s could not be read (%s): the stored certificate is used for whatever name it has", NVS_KEY_NAME, esp_err_to_name(name_err));
-        const bool have_name = name_err == ESP_OK || name_unknown;
         bool not_read = false;
         const bool have_key = nvs && read_blob(handle, NVS_KEY_KEY, s_self_key, s_self_key_length, MAX_DER, &not_read);
         const bool have_cert = nvs && read_blob(handle, NVS_KEY_CERT, s_self_cert, s_self_cert_length, MAX_DER, &not_read);
@@ -829,7 +830,7 @@ namespace
             s_self_cert_length = 0;
             return false;
         }
-        bool ok = key_ok && have_cert && have_name && strcmp(stored_name, fqdn) == 0;
+        bool ok = key_ok && have_cert && name != web_tls_name_t::other;
         // Key, certificate and name are three writes: a new key (made when the stored one was missing or unreadable)
         // whose certificate write then failed or was cut off leaves the certificate of the former key, and with that
         // pair every TLS handshake fails. Such a certificate is issued again for the stored key.
@@ -888,7 +889,8 @@ namespace
             if (!nvs)
                 ESP_LOGW(TAG, "NVS cannot be used: the certificate for %s is made for this start only, not stored", fqdn);
             else if (web_settings_saved_lost())
-                ESP_LOGW(TAG, "The saved web settings were lost: the certificate for %s is not stored", fqdn);
+                ESP_LOGW(TAG, "The saved web settings %s: the certificate for %s is not stored",
+                         web_settings_saved_unreadable() ? "could not be read" : "were lost", fqdn);
             else
             {
                 err = new_key ? nvs_set_blob(handle, NVS_KEY_KEY, s_self_key, s_self_key_length) : ESP_OK;

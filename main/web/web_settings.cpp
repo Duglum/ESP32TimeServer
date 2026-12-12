@@ -1068,8 +1068,15 @@ void web_settings_load_boot()
     // Lost = the mark without the set (sys/record_mark.h). A set that is there but not usable by this firmware is no
     // loss: as before, the defaults are used and it is not saved over.
     size_t saved_size = 0;
-    const bool saved_found = err == ESP_OK && nvs_get_blob(handle, NVS_KEY_SAVED, nullptr, &saved_size) == ESP_OK;
-    if (record_mark_check(NVS_NAMESPACE, NVS_KEY_SAVED, saved_found, 1, nullptr) == record_mark_state_t::lost)
+    const esp_err_t size_err = err == ESP_OK ? nvs_get_blob(handle, NVS_KEY_SAVED, nullptr, &saved_size) : err;
+    bool saved_found = size_err == ESP_OK;
+    // An NVS error of the size query other than "not found" says nothing about the set. Taken for "not stored", the mark
+    // made a set that is there read as lost (with the advice to erase NVS), and without the mark the defaults ran with
+    // Save allowed: the read below decides instead, and the mark is checked after it
+    const bool size_unknown = err == ESP_OK && size_err != ESP_OK && size_err != ESP_ERR_NVS_NOT_FOUND;
+    if (size_unknown)
+        ESP_LOGW(TAG, "Stored web settings '%s': the size query failed (%s)", NVS_KEY_SAVED, esp_err_to_name(size_err));
+    else if (record_mark_check(NVS_NAMESPACE, NVS_KEY_SAVED, saved_found, 1, nullptr) == record_mark_state_t::lost)
         s_saved_lost = true;
     if (err == ESP_OK)
     {
@@ -1088,12 +1095,19 @@ void web_settings_load_boot()
             nvs_close(handle);
             app_restart_not_kept("settings_no_memory");
         }
+        // The size query failed: a read that gave an answer (read, or not found) is checked against the mark now
+        if (size_unknown && (read_err == ESP_OK || read_err == ESP_ERR_NVS_NOT_FOUND))
+        {
+            saved_found = read_err == ESP_OK;
+            if (record_mark_check(NVS_NAMESPACE, NVS_KEY_SAVED, saved_found, 1, nullptr) == record_mark_state_t::lost)
+                s_saved_lost = true;
+        }
         // Stored (the size query found it) but not read: an NVS error, or the item gone between the two reads (ESP-IDF
-        // erases a blob whose data fails its CRC and then reports it missing). Taken for "not stored", the defaults
-        // would run with Save allowed and the TLS certificate stored for the default name, over what is stored: this
-        // start runs as with the set lost instead (nothing is saved). A restart is not made: an error that stays would
-        // repeat it at every start.
-        if (saved_found && !saved_read && read_err != ESP_OK)
+        // erases a blob whose data fails its CRC and then reports it missing). Or both reads failed with an NVS error.
+        // Taken for "not stored", the defaults would run with Save allowed and the TLS certificate stored for the
+        // default name, over what is stored: this start runs as with the set lost instead (nothing is saved). A restart
+        // is not made: an error that stays would repeat it at every start.
+        if (!saved_read && ((saved_found && read_err != ESP_OK) || (size_unknown && read_err != ESP_OK && read_err != ESP_ERR_NVS_NOT_FOUND)))
         {
             ESP_LOGE(TAG, "The saved settings could not be read (%s): this start runs as with them lost", esp_err_to_name(read_err));
             s_saved_lost = true;

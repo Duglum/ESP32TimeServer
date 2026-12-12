@@ -1850,7 +1850,10 @@ namespace
     {
         char address[INET6_ADDRSTRLEN];
         format_address(peer, address, sizeof(address));
-        ESP_LOGW(TAG, "Web admin: login from %s (user '%s') refused: %s was lost (NVS)", address, user, what);
+        if (settings_unread_only())
+            ESP_LOGW(TAG, "Web admin: login from %s (user '%s') refused: the saved settings could not be read at this start (NVS)", address, user);
+        else
+            ESP_LOGW(TAG, "Web admin: login from %s (user '%s') refused: %s was lost (NVS)", address, user, what);
         return send_error(req, "403 Forbidden", lost_message());
     }
 
