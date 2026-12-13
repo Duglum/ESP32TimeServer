@@ -555,22 +555,77 @@
     // ---- Firmware update ----
     'Firmware and Configuration': 'Firmware und Konfiguration',
     'Configuration': 'Konfiguration',
-    '<em>Export configuration</em> saves all settings in use, the allow-list and an own TLS certificate with its key as a JSON file; <em>Import configuration</em> loads such a file and replaces all settings and the allow-list at once. Not in the file: the password of this page, the key of the self-signed certificate and the TOTP tokens.':
-      '<em>Konfiguration exportieren</em> speichert alle verwendeten Einstellungen, die Allow-List und ein eigenes TLS-Zertifikat mit seinem Schlüssel als JSON-Datei; <em>Konfiguration importieren</em> lädt eine solche Datei und ersetzt alle Einstellungen und die Allow-List auf einmal. Nicht in der Datei: das Passwort dieser Seite, der Schlüssel des selbstsignierten Zertifikats und die TOTP-Tokens.',
-    'The file contains secrets in clear text (MQTT password, NTP and PTP keys, the shared secrets of the RADIUS servers, the key of an own TLS certificate): keep it as safe as a password.':
-      'Die Datei enthält Geheimnisse im Klartext (MQTT-Passwort, NTP- und PTP-Schlüssel, die Shared Secrets der RADIUS-Server, der Schlüssel eines eigenen TLS-Zertifikats): bewahren Sie sie so sicher auf wie ein Passwort.',
+    '<em>Export configuration</em> saves all settings in use, the allow-list, an own TLS certificate with its key, the password of this page (as its stored salted hash) and the TOTP tokens with their keys and recovery codes as a JSON file; <em>Import configuration</em> loads such a file and replaces all of them at once, after a confirmation. Not in the file: the key of the self-signed certificate.':
+      '<em>Konfiguration exportieren</em> speichert alle verwendeten Einstellungen, die Allow-List, ein eigenes TLS-Zertifikat mit seinem Schlüssel, das Passwort dieser Seite (als seinen gespeicherten gesalzenen Hash) und die TOTP-Tokens mit ihren Schlüsseln und Wiederherstellungscodes als JSON-Datei; <em>Konfiguration importieren</em> lädt eine solche Datei und ersetzt all das auf einmal, nach einer Rückfrage. Nicht in der Datei: der Schlüssel des selbstsignierten Zertifikats.',
+    'The file contains secrets in clear text (MQTT password, NTP and PTP keys, the shared secrets of the RADIUS servers, the key of an own TLS certificate, the keys of the TOTP tokens) and the hash of the password: keep it as safe as a password.':
+      'Die Datei enthält Geheimnisse im Klartext (MQTT-Passwort, NTP- und PTP-Schlüssel, die Shared Secrets der RADIUS-Server, der Schlüssel eines eigenen TLS-Zertifikats, die Schlüssel der TOTP-Tokens) und den Hash des Passworts: bewahren Sie sie so sicher auf wie ein Passwort.',
     'Export configuration': 'Konfiguration exportieren',
     'Configuration file (.json)': 'Konfigurationsdatei (.json)',
-    'The file is checked like <em>Apply</em> and saved; the device restarts if a setting needs it. Changed network settings have to be confirmed within 120 s and saved afterwards. A setting the file lacks gets its default; a file without an allow-list leaves the allow-list unchanged, a file without a TLS certificate the certificate.':
-      'Die Datei wird wie bei <em>Übernehmen</em> geprüft und gespeichert; das Gerät startet neu, wenn eine Einstellung das braucht. Geänderte Netzwerkeinstellungen müssen innerhalb von 120 s bestätigt und danach gespeichert werden. Eine Einstellung, die in der Datei fehlt, erhält ihren Standardwert; eine Datei ohne Allow-List lässt die Allow-List unverändert, eine Datei ohne TLS-Zertifikat das Zertifikat.',
+    'The file is checked like <em>Apply</em> and saved; the device restarts if a setting needs it. Changed network settings have to be confirmed within 120 s and saved afterwards. A setting the file lacks gets its default; a file without an allow-list leaves the allow-list unchanged, a file without a TLS certificate the certificate, a file without a password the password and a file without TOTP tokens the tokens. A list of TOTP tokens replaces all tokens of the device.':
+      'Die Datei wird wie bei <em>Übernehmen</em> geprüft und gespeichert; das Gerät startet neu, wenn eine Einstellung das braucht. Geänderte Netzwerkeinstellungen müssen innerhalb von 120 s bestätigt und danach gespeichert werden. Eine Einstellung, die in der Datei fehlt, erhält ihren Standardwert; eine Datei ohne Allow-List lässt die Allow-List unverändert, eine Datei ohne TLS-Zertifikat das Zertifikat, eine Datei ohne Passwort das Passwort und eine Datei ohne TOTP-Tokens die Tokens. Eine Liste von TOTP-Tokens ersetzt alle Tokens des Geräts.',
+    'The current password is only needed when the file changes the password of this page.':
+      'Das aktuelle Passwort wird nur gebraucht, wenn die Datei das Passwort dieser Seite ändert.',
     'Import configuration': 'Konfiguration importieren',
     'Configuration exported. The file contains secrets: keep it safe.': 'Konfiguration exportiert. Die Datei enthält Geheimnisse: sicher aufbewahren.',
     'The file is no JSON file.': 'Die Datei ist keine JSON-Datei.',
-    'Replace all settings and the allow-list with those of {file}?': 'Alle Einstellungen und die Allow-List durch die aus {file} ersetzen?',
+    'Import {file}? It replaces the settings in use and, where the file has them, the allow-list, the TLS certificate, the password of this page and the TOTP tokens. This cannot be undone.':
+      '{file} importieren? Das ersetzt die verwendeten Einstellungen und, wo die Datei sie enthält, die Allow-List, das TLS-Zertifikat, das Passwort dieser Seite und die TOTP-Tokens. Das lässt sich nicht rückgängig machen.',
+    'Warning: the file contains no password. The password of this page stays as it is.':
+      'Warnung: Die Datei enthält kein Passwort. Das Passwort dieser Seite bleibt, wie es ist.',
+    'The password of this page goes back to the default password "password".':
+      'Das Passwort dieser Seite wird auf das Standardpasswort „password“ zurückgesetzt.',
+    'The password of this page goes back to the default password "password" (the current password is needed).':
+      'Das Passwort dieser Seite wird auf das Standardpasswort „password“ zurückgesetzt (das aktuelle Passwort wird benötigt).',
+    'The password of this page is replaced by the one of the file (if it differs, the current password is needed).':
+      'Das Passwort dieser Seite wird durch das der Datei ersetzt (wenn es sich unterscheidet, wird das aktuelle Passwort gebraucht).',
+    'Warning: the file contains no TOTP tokens, but requires TOTP codes. The tokens of the device stay as they are.':
+      'Warnung: Die Datei enthält keine TOTP-Tokens, verlangt aber TOTP-Codes. Die Tokens des Geräts bleiben, wie sie sind.',
+    'All TOTP tokens of the device are deleted.': 'Alle TOTP-Tokens des Geräts werden gelöscht.',
+    "The TOTP tokens of the device are replaced by the file's {n} token(s): {users}.":
+      'Die TOTP-Tokens des Geräts werden durch die {n} Token(s) der Datei ersetzt: {users}.',
+    'Deleted: the TOTP tokens of {users} (not while changed network settings wait for their confirmation: then they are kept).':
+      'Gelöscht: die TOTP-Tokens von {users} (nicht, solange geänderte Netzwerkeinstellungen auf ihre Bestätigung warten: dann bleiben sie erhalten).',
+    'Warning: the file requires a TOTP code for admin, but neither the file nor the device has a TOTP token for admin. The device refuses this import.':
+      'Warnung: Die Datei verlangt einen TOTP-Code für admin, aber weder die Datei noch das Gerät hat einen TOTP-Token für admin. Das Gerät lehnt diesen Import ab.',
+    'Warning: a TOTP code is required for admin now, but the file has no TOTP token for admin. The device refuses this import.':
+      'Warnung: Für admin ist jetzt ein TOTP-Code Pflicht, aber die Datei hat keinen TOTP-Token für admin. Das Gerät lehnt diesen Import ab.',
+    'Warning: the file has no TOTP token for your user {user}, whose login requires a TOTP code. The device refuses this import.':
+      'Warnung: Die Datei hat keinen TOTP-Token für Ihren Benutzer {user}, dessen Login einen TOTP-Code verlangt. Das Gerät lehnt diesen Import ab.',
+    'The password and the TOTP tokens of the file are already in use.': 'Das Passwort und die TOTP-Tokens der Datei sind bereits in Verwendung.',
+    'The password of the file is already in use.': 'Das Passwort der Datei ist bereits in Verwendung.',
+    'The TOTP tokens of the file are already in use.': 'Die TOTP-Tokens der Datei sind bereits in Verwendung.',
+    'The TOTP tokens could not all be replaced: check them under Security': 'Die TOTP-Tokens konnten nicht alle ersetzt werden: Prüfen Sie sie unter Sicherheit',
+    'The TOTP tokens of users not in the file were kept: import the file again once the network settings are saved':
+      'Die TOTP-Tokens von Benutzern, die nicht in der Datei stehen, wurden behalten: Importieren Sie die Datei erneut, sobald die Netzwerkeinstellungen gespeichert sind',
+    'Warning: the file requires a TOTP code for admin, but contains no TOTP secret for admin. The device refuses this import.':
+      'Warnung: Die Datei verlangt einen TOTP-Code für admin, enthält aber kein TOTP-Secret für admin. Das Gerät lehnt diesen Import ab.',
+    'Warning: a TOTP token of the file has no secret. The device refuses this import.':
+      'Warnung: Ein TOTP-Token der Datei hat kein Secret. Das Gerät lehnt diesen Import ab.',
+    'The password of this page was changed: other sessions were closed.':
+      'Das Passwort dieser Seite wurde geändert: andere Sitzungen wurden beendet.',
+    'The TOTP tokens of the device were replaced by those of the file.': 'Die TOTP-Token des Geräts wurden durch die der Datei ersetzt.',
+    'Configuration file: web_password: {"default": true} or algorithm pbkdf2-sha256 with iterations (1000 to 10000), salt (32 hex digits) and hash (64 hex digits) expected':
+      'Konfigurationsdatei: web_password: {"default": true} oder algorithm pbkdf2-sha256 mit iterations (1000 bis 10000), salt (32 Hex-Ziffern) und hash (64 Hex-Ziffern) erwartet',
+    'Configuration file: web_login.totp_local requires a TOTP code for admin, but the list totp_tokens has no token for admin':
+      'Konfigurationsdatei: web_login.totp_local verlangt einen TOTP-Code für admin, aber die Liste totp_tokens hat keinen Token für admin',
+    'The file has no TOTP token for admin: switch off "Required for the local user" first (in use and saved), admin could not log in without the token':
+      'Die Datei hat keinen TOTP-Token für admin: Schalten Sie zuerst „Pflicht für den lokalen Benutzer“ aus (in Verwendung und gespeichert), admin könnte sich ohne den Token nicht anmelden',
+    'The file has no TOTP token for your user: your own token cannot be deleted while the second factor is required for your login':
+      'Die Datei hat keinen TOTP-Token für Ihren Benutzer: Ihr eigener Token lässt sich nicht löschen, solange der zweite Faktor für Ihren Login Pflicht ist',
+    'The data of the file do not fit in NVS (with the room for writing the settings again): nothing was stored':
+      'Die Daten der Datei passen nicht in den NVS (mit dem Platz, um die Einstellungen erneut zu schreiben): Es wurde nichts gespeichert',
+    'The stored password was lost: an import cannot replace it (erase NVS over the USB port, see the README)':
+      'Das gespeicherte Passwort ging verloren: Ein Import kann es nicht ersetzen (NVS über den USB-Port löschen, siehe README)',
+    'The file changes the password of this page: type the current password':
+      'Die Datei ändert das Passwort dieser Seite: Geben Sie das aktuelle Passwort ein',
+    'The password could not be stored': 'Das Passwort konnte nicht gespeichert werden',
+    'The password of the file could not be checked': 'Das Passwort der Datei konnte nicht geprüft werden',
+    'current_password: a text of at most 128 characters expected': 'current_password: ein Text mit höchstens 128 Zeichen erwartet',
+    'The saved settings cannot be read': 'Die gespeicherten Einstellungen können nicht gelesen werden',
     'This is no configuration file of ESP32 Time Server': 'Dies ist keine Konfigurationsdatei von ESP32 Time Server',
     'Configuration file: the settings are missing': 'Konfigurationsdatei: die Einstellungen fehlen',
     'Request body nested too deeply or with too many values': 'Anfrage zu tief verschachtelt oder mit zu vielen Werten',
-    'The file is too large for a configuration file (at most 25 kB).': 'Die Datei ist zu groß für eine Konfigurationsdatei (höchstens 25 kB).',
+    'The file is too large for a configuration file (at most 34 kB).': 'Die Datei ist zu groß für eine Konfigurationsdatei (höchstens 34 kB).',
     'Configuration imported. The device restarts once with it: confirm the network settings within 120 s, then save them.':
       'Konfiguration importiert. Das Gerät startet einmal damit neu: die Netzwerkeinstellungen innerhalb von 120 s bestätigen und dann speichern.',
     'Configuration imported, not saved yet: confirm the network settings within 120 s, then save them.':
@@ -777,7 +832,7 @@
     'No token for this user': 'Kein Token für diesen Benutzer',
     'Set up a TOTP token for admin first: the local login would be impossible without it.': 'Richten Sie zuerst einen TOTP-Token für admin ein: Ohne ihn wäre der lokale Login unmöglich.',
     'Set up the token again (it has expired)': 'Richten Sie den Token neu ein (er ist abgelaufen)',
-    'Switch off "Required for the local user" first: admin could not log in without the token': 'Schalten Sie zuerst „Pflicht für den lokalen Benutzer“ aus: admin könnte sich ohne den Token nicht anmelden',
+    'Switch off "Required for the local user" first (in use and saved): admin could not log in without the token': 'Schalten Sie zuerst „Pflicht für den lokalen Benutzer“ aus (in Verwendung und gespeichert): admin könnte sich ohne den Token nicht anmelden',
     'The local password can only be switched off in a session that was logged in by RADIUS.': 'Das lokale Passwort lässt sich nur in einer Sitzung ausschalten, die per RADIUS angemeldet wurde.',
     'The login has expired: log in again': 'Der Login ist abgelaufen: Melden Sie sich neu an',
     'The new TOTP token could not be made': 'Der neue TOTP-Token konnte nicht erzeugt werden',
@@ -814,8 +869,8 @@
       'Die Uhr des Geräts ist nicht gestellt (noch keine GNSS-Zeit): TOTP-Codes können nicht geprüft werden; nur die Wiederherstellungscodes funktionieren.',
     'The clock of the device is not set (no GNSS time yet): TOTP codes cannot be checked yet':
       'Die Uhr des Geräts ist nicht gestellt (noch keine GNSS-Zeit): TOTP-Codes können noch nicht geprüft werden',
-    'The tokens and recovery codes are stored at once in NVS (not in the configuration file, erased by <em>Reset to defaults</em>); at most 9 tokens, and only while NVS keeps room for the settings (Diagnostics, NVS). The check boxes are part of the settings (<em>Apply</em>, <em>Save Settings</em>, export). Wrong codes count for the login lock-out like wrong passwords.':
-      'Die Tokens und Wiederherstellungscodes werden sofort im NVS gespeichert (nicht in der Konfigurationsdatei, gelöscht durch <em>Auf Standard zurücksetzen</em>); höchstens 9 Tokens, und nur solange im NVS Platz für die Einstellungen bleibt (Diagnose, NVS). Die Schalter gehören zu den Einstellungen (<em>Übernehmen</em>, <em>Einstellungen speichern</em>, Export). Falsche Codes zählen für die Login-Sperre wie falsche Passwörter.',
+    'The tokens and recovery codes are stored at once in NVS (also in the configuration file, erased by <em>Reset to defaults</em>); at most 9 tokens, and only while NVS keeps room for the settings (Diagnostics, NVS). The check boxes are part of the settings (<em>Apply</em>, <em>Save Settings</em>, export). Wrong codes count for the login lock-out like wrong passwords.':
+      'Die Tokens und Wiederherstellungscodes werden sofort im NVS gespeichert (auch in der Konfigurationsdatei, gelöscht durch <em>Auf Standard zurücksetzen</em>); höchstens 9 Tokens, und nur solange im NVS Platz für die Einstellungen bleibt (Diagnose, NVS). Die Schalter gehören zu den Einstellungen (<em>Übernehmen</em>, <em>Einstellungen speichern</em>, Export). Falsche Codes zählen für die Login-Sperre wie falsche Passwörter.',
     'Scripted uploads use the local password, which is switched off: use the page':
       'Uploads per Skript verwenden das lokale Passwort, das ausgeschaltet ist: Verwenden Sie die Seite',
     '{n} of {max}': '{n} von {max}',
@@ -1129,6 +1184,17 @@
     ['Configuration file: allow-list of at most %u entries expected', 'Konfigurationsdatei: Allow-List mit höchstens {1} Einträgen erwartet'],
     ['Configuration file: allow-list entry %u is not an address or CIDR network', 'Konfigurationsdatei: Eintrag {1} der Allow-List ist keine Adresse und kein CIDR-Netz'],
     ['Configuration file: format %d is not supported', 'Konfigurationsdatei: Format {1} wird nicht unterstützt'],
+    ['Configuration file: totp_tokens: a list of at most %u tokens expected', 'Konfigurationsdatei: totp_tokens: eine Liste mit höchstens {1} Tokens erwartet'],
+    ['Configuration file: TOTP token %u: user (1 to 64 characters, no control characters) and secret (base32 of 20 bytes: 32 characters) expected', 'Konfigurationsdatei: TOTP-Token {1}: user (1 bis 64 Zeichen, keine Steuerzeichen) und secret (Base32 von 20 Bytes: 32 Zeichen) erwartet'],
+    ['Configuration file: TOTP tokens %u and %u have the same user', 'Konfigurationsdatei: Die TOTP-Tokens {1} und {2} haben denselben Benutzer'],
+    ['Configuration file: TOTP token %u: created and last_used (0 to 4102444800) and last_step (0 to 136748160): whole numbers expected', 'Konfigurationsdatei: TOTP-Token {1}: created und last_used (0 bis 4102444800) und last_step (0 bis 136748160): ganze Zahlen erwartet'],
+    ['Configuration file: TOTP token %u: recovery_salt (16 hex digits) and recovery_codes (10 entries: 32 hex digits or null) expected', 'Konfigurationsdatei: TOTP-Token {1}: recovery_salt (16 Hex-Ziffern) und recovery_codes (10 Einträge: 32 Hex-Ziffern oder null) erwartet'],
+    ['Configuration file: TOTP token %u: last_step is later than the time step of now (every code would be refused)', 'Konfigurationsdatei: TOTP-Token {1}: last_step liegt nach dem Zeitschritt von jetzt (jeder Code würde abgelehnt)'],
+    ['Configuration file: TOTP token %u: no free slot before the settings are saved, and a TOTP code is required for its user: first delete the TOTP token of a user who is not in the file', 'Konfigurationsdatei: TOTP-Token {1}: kein freier Platz, bevor die Einstellungen gespeichert sind, und für seinen Benutzer ist ein TOTP-Code Pflicht: Löschen Sie zuerst den TOTP-Token eines Benutzers, der nicht in der Datei steht'],
+    ['Configuration file: TOTP token %u: no free slot (the slots of lost tokens stay theirs)', 'Konfigurationsdatei: TOTP-Token {1}: kein freier Platz (die Plätze verlorener Tokens bleiben ihre)'],
+    ['Configuration file: TOTP token %u: no free slot while the tokens of users not in the file are kept (the network settings change: import the file again once they are saved)', 'Konfigurationsdatei: TOTP-Token {1}: kein freier Platz, solange die Tokens von Benutzern, die nicht in der Datei stehen, erhalten bleiben (die Netzwerkeinstellungen ändern sich: Importieren Sie die Datei erneut, sobald sie gespeichert sind)'],
+    ['Configuration file: TOTP token %u: the stored token of this user was lost, a new one needs an erase of NVS over the USB port', 'Konfigurationsdatei: TOTP-Token {1}: Der gespeicherte Token dieses Benutzers ging verloren, ein neuer braucht ein Löschen des NVS über den USB-Port'],
+    ['The TOTP tokens could not be stored (%s)', 'Die TOTP-Tokens konnten nicht gespeichert werden ({1})'],
     ['WS2812 data pin: GPIO %d cannot be used', 'WS2812-Daten-Pin: GPIO {1} kann nicht verwendet werden'],
     ['GPIO %d is used twice (%s, %s)', 'GPIO {1} ist doppelt belegt ({2}, {3})'],
     ['LED colour %u is not a 24-bit RGB value', 'LED-Farbe {1} ist kein 24-Bit-RGB-Wert'],

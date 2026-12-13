@@ -6,6 +6,8 @@
 
 #include "web_auth.h"
 #include "web_settings.h"
+#include "auth/auth_transfer.h"
+#include "web_tls_pair.h" // web_tls_nvs_entries_max/min(): the NVS entries of a blob
 #include "custom/nvs_blob.h"
 #include "sys/nvs_state.h"
 #include "sys/record_mark.h"
@@ -37,10 +39,16 @@ namespace
     constexpr char NVS_KEY_ALLOW[] = "allow";
     constexpr uint32_t PASSWORD_MAGIC = 0x57505744u; // "WPWD"
     constexpr uint32_t ALLOW_MAGIC = 0x57414C4Cu;    // "WALL"
-    // PBKDF2 iterations: about 0.3 s per check on the ESP32-P4. Stored with the hash, so it can be raised later.
+    // PBKDF2 iterations: about 0.55 s per check on the ESP32-P4 (about 0.06 s per 1000 iterations, measured on the board
+    // 2026-12-13: a login took 0.84 s with 10000 and 0.30 s with 1000). Stored with the hash; the start and an import take
+    // at most AUTH_PASSWORD_ITERATIONS_MAX, as a check blocks the one task of the web server.
     constexpr uint32_t PBKDF2_ITERATIONS = 10000;
     constexpr size_t SALT_SIZE = 16;
     constexpr size_t HASH_SIZE = 32;
+    // The configuration file carries the record as it is (auth/auth_transfer.h); the start accepts the iterations an
+    // import accepts (AUTH_PASSWORD_ITERATIONS_MIN to _MAX)
+    static_assert(SALT_SIZE == AUTH_PASSWORD_SALT_SIZE && HASH_SIZE == AUTH_PASSWORD_HASH_SIZE, "the record of the file");
+    static_assert(PBKDF2_ITERATIONS >= AUTH_PASSWORD_ITERATIONS_MIN && PBKDF2_ITERATIONS <= AUTH_PASSWORD_ITERATIONS_MAX, "a record the start takes");
     constexpr char DEFAULT_PASSWORD[] = "password";
 
     struct password_record_t
@@ -297,6 +305,76 @@ namespace
         app_restart_not_kept("nvs_no_memory");
     }
 
+    // Default password: hashed with a random salt at every boot, so it is checked exactly like a stored one
+    void use_default_password()
+    {
+        s_password = password_record_t{};
+        s_password.magic = PASSWORD_MAGIC;
+        s_password.iterations = PBKDF2_ITERATIONS;
+        esp_fill_random(s_password.salt, SALT_SIZE);
+        if (!pbkdf2_sha256(DEFAULT_PASSWORD, strlen(DEFAULT_PASSWORD), s_password.salt, SALT_SIZE, PBKDF2_ITERATIONS, s_password.hash))
+        {
+            ESP_LOGE(TAG, "Web admin: the password hash could not be computed, logins are impossible");
+            esp_fill_random(s_password.hash, HASH_SIZE); // nothing matches
+        }
+    }
+
+    // Stores record (magic and CRC set here) and its mark, and uses it (sys/record_mark.h: the mark after the record)
+    esp_err_t store_password_record(password_record_t &record)
+    {
+        record.magic = PASSWORD_MAGIC;
+        record.crc = crc_of(&record, offsetof(password_record_t, crc));
+        nvs_handle_t handle = 0;
+        esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE_PURGE, &handle);
+        if (err == ESP_OK)
+        {
+            err = nvs_set_blob(handle, NVS_KEY_PASSWORD, &record, sizeof(record));
+            if (err == ESP_OK)
+                err = nvs_commit(handle);
+            nvs_close(handle);
+        }
+        if (err != ESP_OK)
+            return err;
+        // Without the mark the record is still used; the next start sets it
+        const esp_err_t mark_err = record_mark_set(NVS_NAMESPACE, NVS_KEY_PASSWORD, 1);
+        if (mark_err != ESP_OK)
+            ESP_LOGW(TAG, "Web admin: the mark of the password could not be stored (%s)", esp_err_to_name(mark_err));
+        s_password = record;
+        s_password_stored = true;
+        return ESP_OK;
+    }
+
+    // Erases the stored password (the mark first, sys/record_mark.h) and uses the default one
+    esp_err_t erase_password_record()
+    {
+        esp_err_t err = record_mark_clear(NVS_NAMESPACE, NVS_KEY_PASSWORD);
+        if (err != ESP_OK)
+            return err;
+        nvs_handle_t handle = 0;
+        err = nvs_open(NVS_NAMESPACE, NVS_READWRITE_PURGE, &handle);
+        if (err == ESP_OK)
+        {
+            err = nvs_erase_key(handle, NVS_KEY_PASSWORD);
+            if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND)
+                err = nvs_commit(handle);
+            nvs_close(handle);
+        }
+        if (err != ESP_OK)
+            return err; // the record stays and is used (without its mark; the next start sets it again)
+        s_password_stored = false;
+        use_default_password();
+        return ESP_OK;
+    }
+
+    // Every session except the one of keep_session_token ends (a changed password)
+    void end_other_sessions(const char *keep_session_token)
+    {
+        session_t *keep = find_session(keep_session_token);
+        for (session_t &session : s_sessions)
+            if (&session != keep)
+                session = session_t{};
+    }
+
     bool load_allow_list()
     {
         nvs_handle_t handle = 0;
@@ -371,7 +449,8 @@ void web_auth_init()
         password_record_t record{};
         size_t length = sizeof(record);
         if (nvs_get_blob(handle, NVS_KEY_PASSWORD, &record, &length) == ESP_OK && length == sizeof(record) &&
-            record.magic == PASSWORD_MAGIC && record.iterations >= 1000 && record.iterations <= 1000000 &&
+            record.magic == PASSWORD_MAGIC && record.iterations >= AUTH_PASSWORD_ITERATIONS_MIN &&
+            record.iterations <= AUTH_PASSWORD_ITERATIONS_MAX &&
             record.crc == crc_of(&record, offsetof(password_record_t, crc)))
         {
             s_password = record;
@@ -388,17 +467,7 @@ void web_auth_init()
         esp_fill_random(s_password.hash, HASH_SIZE); // nothing matches, also without the check of s_password_lost
     }
     else if (!s_password_stored)
-    {
-        // Default password: hashed with a random salt at every boot, so it is checked exactly like a stored one
-        s_password.magic = PASSWORD_MAGIC;
-        s_password.iterations = PBKDF2_ITERATIONS;
-        esp_fill_random(s_password.salt, SALT_SIZE);
-        if (!pbkdf2_sha256(DEFAULT_PASSWORD, strlen(DEFAULT_PASSWORD), s_password.salt, SALT_SIZE, PBKDF2_ITERATIONS, s_password.hash))
-        {
-            ESP_LOGE(TAG, "Web admin: the password hash could not be computed, logins are impossible");
-            esp_fill_random(s_password.hash, HASH_SIZE); // nothing matches
-        }
-    }
+        use_default_password();
 
     const bool allow_loaded = load_allow_list();
     s_allow_lost = record_mark_check(NVS_NAMESPACE, NVS_KEY_ALLOW, allow_loaded, 1, nullptr) == record_mark_state_t::lost;
@@ -467,38 +536,80 @@ esp_err_t web_auth_set_password(const char *password, size_t length, const char 
             return ESP_ERR_INVALID_ARG;
 
     password_record_t record{};
-    record.magic = PASSWORD_MAGIC;
     record.iterations = PBKDF2_ITERATIONS;
     esp_fill_random(record.salt, SALT_SIZE);
     if (!pbkdf2_sha256(password, length, record.salt, SALT_SIZE, record.iterations, record.hash))
         return ESP_FAIL;
-    record.crc = crc_of(&record, offsetof(password_record_t, crc));
+    const esp_err_t err = store_password_record(record);
+    if (err != ESP_OK)
+        return err;
+    end_other_sessions(keep_session_token);
+    ESP_LOGI(TAG, "Web admin: password changed");
+    return ESP_OK;
+}
 
-    nvs_handle_t handle = 0;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE_PURGE, &handle);
-    if (err == ESP_OK)
+bool web_auth_password_export(auth_password_t &out)
+{
+    out = auth_password_t{};
+    if (s_password_lost)
+        return false;
+    out.is_default = !s_password_stored;
+    if (s_password_stored)
     {
-        err = nvs_set_blob(handle, NVS_KEY_PASSWORD, &record, sizeof(record));
-        if (err == ESP_OK)
-            err = nvs_commit(handle);
-        nvs_close(handle);
+        out.iterations = s_password.iterations;
+        memcpy(out.salt, s_password.salt, SALT_SIZE);
+        memcpy(out.hash, s_password.hash, HASH_SIZE);
+    }
+    return true;
+}
+
+bool web_auth_password_same(const auth_password_t &in)
+{
+    auth_password_t in_use{};
+    const secret_wipe_t wipe_in_use(&in_use, sizeof(in_use));
+    return web_auth_password_export(in_use) && auth_password_same(in_use, in);
+}
+
+bool web_auth_password_default_hash(auth_password_t &in)
+{
+    if (in.is_default || web_auth_password_same(in) || in.iterations < AUTH_PASSWORD_ITERATIONS_MIN ||
+        in.iterations > AUTH_PASSWORD_ITERATIONS_MAX)
+        return true;
+    uint8_t hash[HASH_SIZE];
+    const secret_wipe_t wipe_hash(hash, sizeof(hash));
+    if (!pbkdf2_sha256(DEFAULT_PASSWORD, strlen(DEFAULT_PASSWORD), in.salt, SALT_SIZE, in.iterations, hash))
+        return false; // not known (PBKDF2 failed, e.g. for lack of memory): the import is refused
+    if (web_constant_time_equal(hash, in.hash, HASH_SIZE))
+    {
+        in = auth_password_t{};
+        in.is_default = true;
+    }
+    return true;
+}
+
+esp_err_t web_auth_import_password(const auth_password_t &in, const char *keep_session_token)
+{
+    if (s_password_lost)
+        return ESP_ERR_INVALID_STATE; // ends with an erase of NVS only (README, Lost stored security data)
+    if (web_auth_password_same(in))
+        return ESP_OK;
+    if (!in.is_default && (in.iterations < AUTH_PASSWORD_ITERATIONS_MIN || in.iterations > AUTH_PASSWORD_ITERATIONS_MAX))
+        return ESP_ERR_INVALID_ARG;
+    esp_err_t err = ESP_OK;
+    if (in.is_default)
+        err = erase_password_record();
+    else
+    {
+        password_record_t record{};
+        record.iterations = in.iterations;
+        memcpy(record.salt, in.salt, SALT_SIZE);
+        memcpy(record.hash, in.hash, HASH_SIZE);
+        err = store_password_record(record);
     }
     if (err != ESP_OK)
         return err;
-    // The mark after the record (sys/record_mark.h). Without it the record is still used; the next start sets it.
-    const esp_err_t mark_err = record_mark_set(NVS_NAMESPACE, NVS_KEY_PASSWORD, 1);
-    if (mark_err != ESP_OK)
-        ESP_LOGW(TAG, "Web admin: the mark of the password could not be stored (%s)", esp_err_to_name(mark_err));
-
-    s_password = record;
-    s_password_stored = true;
-
-    // Close all other sessions
-    session_t *keep = find_session(keep_session_token);
-    for (session_t &session : s_sessions)
-        if (&session != keep)
-            session = session_t{};
-    ESP_LOGI(TAG, "Web admin: password changed");
+    end_other_sessions(keep_session_token);
+    ESP_LOGI(TAG, "Web admin: password imported%s", in.is_default ? " (the default password)" : "");
     return ESP_OK;
 }
 
@@ -612,6 +723,37 @@ bool web_auth_source_allowed(const sockaddr_storage &source)
         if (entry_matches(s_allow[i], mapped))
             return true;
     return false;
+}
+
+bool web_auth_allow_list_allows(const web_allow_entry_t *entries, size_t count, const sockaddr_storage &client)
+{
+    if (count == 0)
+        return true;
+    uint8_t mapped[16];
+    to_mapped(client, mapped);
+    bool client_allowed = false;
+    for (size_t i = 0; i < count && i < WEB_ALLOW_LIST_MAX; ++i)
+        client_allowed = client_allowed || entry_matches(entries[i], mapped);
+    return client_allowed;
+}
+
+void web_auth_allow_list_nvs(size_t &new_entries, size_t &old_entries)
+{
+    // The record and, the first time, its mark (sys/record_mark.h); the old record when one is in use
+    new_entries = web_tls_nvs_entries_max(sizeof(allow_record_t)) + 1;
+    old_entries = s_allow_count > 0 ? web_tls_nvs_entries_min(sizeof(allow_record_t)) : 0;
+}
+
+void web_auth_password_nvs(const auth_password_t &in, size_t &new_entries, size_t &old_entries)
+{
+    new_entries = 0;
+    old_entries = 0;
+    if (web_auth_password_same(in))
+        return; // nothing written
+    if (!in.is_default)
+        new_entries = web_tls_nvs_entries_max(sizeof(password_record_t)) + 1; // the record and, the first time, its mark
+    if (s_password_stored)
+        old_entries = web_tls_nvs_entries_min(sizeof(password_record_t));
 }
 
 esp_err_t web_auth_set_allow_list(const web_allow_entry_t *entries, size_t count, const sockaddr_storage &client)

@@ -1268,22 +1268,33 @@ void web_settings_set_running(const web_settings_t &in)
         xSemaphoreGive(s_mutex);
 }
 
-bool web_settings_get_saved(web_settings_t &out, bool *no_memory)
+bool web_settings_get_saved(web_settings_t &out, bool *no_memory, bool *unreadable)
 {
     if (no_memory != nullptr)
         *no_memory = false;
+    if (unreadable != nullptr)
+        *unreadable = false;
     nvs_handle_t handle = 0;
     const esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
     if (err != ESP_OK)
     {
         if (err == ESP_ERR_NO_MEM && no_memory != nullptr) // no handle (nvs_open() allocates it): not "nothing saved"
             *no_memory = true;
+        else if (err != ESP_ERR_NVS_NOT_FOUND && unreadable != nullptr) // the namespace missing: nothing saved
+            *unreadable = true;
         return false;
     }
     settings_blob_t *blob = big_new<settings_blob_t>();
     if (blob == nullptr && no_memory != nullptr)
         *no_memory = true;
-    bool ok = blob != nullptr && read_blob(handle, NVS_KEY_SAVED, *blob, nullptr, no_memory);
+    esp_err_t read_error = ESP_OK;
+    bool ok = blob != nullptr && read_blob(handle, NVS_KEY_SAVED, *blob, nullptr, no_memory, &read_error);
+    // A set that is there but cannot be read now (an NVS error): not "nothing saved". A record that read_blob() refuses
+    // (another layout, a wrong CRC) is not "unreadable": the start does not use it either, and an import or Save
+    // replaces it.
+    if (!ok && blob != nullptr && read_error != ESP_OK && read_error != ESP_ERR_NVS_NOT_FOUND && !(no_memory != nullptr && *no_memory) &&
+        unreadable != nullptr)
+        *unreadable = true;
     if (ok)
         out = blob->settings;
     big_delete(blob); // zeroed: the saved set with its secrets

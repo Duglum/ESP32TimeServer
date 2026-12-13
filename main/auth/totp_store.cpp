@@ -41,6 +41,8 @@ namespace
 
     // One NVS chunk: nvs_set_blob() of ESP-IDF 6.1.1 recognises an unchanged record (see custom/nvs_blob.h)
     static_assert(sizeof(record_t) <= NVS_BLOB_ONE_CHUNK_MAX, "a larger record needs nvs_blob_set_if_changed()");
+    // The configuration file (auth/auth_transfer.h) carries the fields of the record
+    static_assert(AUTH_TOTP_USER_SIZE == TOTP_USER_SIZE && AUTH_TOTP_TOKENS_MAX == TOTP_TOKENS_MAX, "the tokens of the file");
 
     // The tokens (about 2.7 kB, magic 0: free), taken by totp_store_init
     struct table_t
@@ -61,18 +63,23 @@ namespace
         return (n + 31) / 32 + 4;
     }
 
-    // NVS keeps room for a token and the reserve
-    bool nvs_room_for_token()
+    // NVS keeps room for n new tokens and the reserve
+    bool nvs_room_for_tokens(size_t n)
     {
         nvs_stats_t stats{};
         if (nvs_get_stats(nullptr, &stats) != ESP_OK)
             return true; // unknown: nvs_set_blob tells
-        const size_t needed = nvs_entries_for(sizeof(record_t)) + s_nvs_reserve_entries;
+        const size_t needed = n * nvs_entries_for(sizeof(record_t)) + s_nvs_reserve_entries;
         if (stats.available_entries >= needed)
             return true;
-        ESP_LOGW(TAG, "TOTP: NVS has %u free entries, a new token needs %u (with the room for the settings)",
-                 static_cast<unsigned>(stats.available_entries), static_cast<unsigned>(needed));
+        ESP_LOGW(TAG, "TOTP: NVS has %u free entries, %u new tokens need %u (with the room for the settings)",
+                 static_cast<unsigned>(stats.available_entries), static_cast<unsigned>(n), static_cast<unsigned>(needed));
         return false;
+    }
+
+    bool nvs_room_for_token()
+    {
+        return nvs_room_for_tokens(1);
     }
     SemaphoreHandle_t s_lock = nullptr;
     // A dummy token: a user without one gets the same work as a wrong code
@@ -156,6 +163,43 @@ namespace
             err = nvs_commit(handle);
         nvs_close(handle);
         return err;
+    }
+
+    // The plan of a list that replaces all tokens (auth_totp_plan() of auth/auth_transfer.h) on the table now, with the
+    // NVS room for the tokens that go to empty slots. ESP_ERR_INVALID_STATE a user whose token was lost (*bad: its
+    // index), ESP_ERR_NO_MEM not enough slots (*bad: the first token without one; *why: no_slot or no_slot_now),
+    // ESP_ERR_NVS_NOT_ENOUGH_SPACE no room in NVS for the new tokens with the reserve. Called with the lock held.
+    esp_err_t plan_replace(const auth_totp_token_t *tokens, const bool *now_only, size_t count, bool keep_others, auth_totp_plan_t &plan,
+                           size_t *bad, auth_totp_plan_result_t *why)
+    {
+        auth_totp_slot_t slots[TOTP_TOKENS_MAX];
+        for (size_t i = 0; i < TOTP_TOKENS_MAX; ++i)
+            slots[i] = {s_table->token[i].magic == MAGIC, s_lost[i], s_table->token[i].user};
+        bool user_lost[TOTP_TOKENS_MAX] = {};
+        for (size_t k = 0; k < count && k < TOTP_TOKENS_MAX; ++k)
+            user_lost[k] = lost(tokens[k].user);
+        const auth_totp_plan_result_t result = auth_totp_plan(slots, tokens, user_lost, now_only, count, keep_others, plan);
+        if (bad != nullptr)
+            *bad = plan.bad;
+        if (why != nullptr)
+            *why = result;
+        if (result == auth_totp_plan_result_t::lost_user)
+            return ESP_ERR_INVALID_STATE;
+        if (result != auth_totp_plan_result_t::ok)
+            return ESP_ERR_NO_MEM;
+        return plan.into_empty > 0 && !nvs_room_for_tokens(plan.into_empty) ? ESP_ERR_NVS_NOT_ENOUGH_SPACE : ESP_OK;
+    }
+
+    void token_of(const record_t &r, auth_totp_token_t &out)
+    {
+        out = auth_totp_token_t{};
+        snprintf(out.user, sizeof(out.user), "%s", r.user);
+        memcpy(out.secret, r.secret, sizeof(out.secret));
+        memcpy(out.salt, r.salt, sizeof(out.salt));
+        memcpy(out.hashes, r.hashes, sizeof(out.hashes));
+        out.created_s = r.created_s;
+        out.last_used_s = r.last_used_s;
+        out.last_step = r.last_step;
     }
 
     int64_t now_s()
@@ -392,4 +436,203 @@ totp_check_t totp_store_check(const char *user, const char *typed)
     if (!code)
         ESP_LOGW(TAG, "TOTP: '%s' used a recovery code", user);
     return code ? totp_check_t::code : totp_check_t::recovery;
+}
+
+size_t totp_store_export(auth_totp_token_t *out, size_t capacity)
+{
+    if (s_lock == nullptr)
+        return 0;
+    lock_t lock;
+    size_t n = 0;
+    for (const record_t &r : s_table->token)
+    {
+        if (r.magic != MAGIC || n == capacity)
+            continue;
+        token_of(r, out[n++]);
+    }
+    return n;
+}
+
+esp_err_t totp_store_replace_check(const auth_totp_token_t *tokens, const bool *now_only, size_t count, bool keep_others, size_t *bad,
+                                   auth_totp_plan_result_t *why)
+{
+    if (s_lock == nullptr)
+        return ESP_ERR_INVALID_STATE;
+    if (count > TOTP_TOKENS_MAX)
+        return ESP_ERR_NO_MEM;
+    lock_t lock;
+    auth_totp_plan_t plan{};
+    return plan_replace(tokens, now_only, count, keep_others, plan, bad, why);
+}
+
+bool totp_store_has_others(const auth_totp_token_t *tokens, size_t count)
+{
+    if (s_lock == nullptr)
+        return false;
+    lock_t lock;
+    for (const record_t &r : s_table->token)
+        if (r.magic == MAGIC && !auth_totp_list_has(tokens, count, r.user))
+            return true;
+    return false;
+}
+
+void totp_store_replace_nvs(const auth_totp_token_t *tokens, const bool *now_only, size_t count, bool keep_others, size_t &new_entries,
+                            size_t &old_entries)
+{
+    new_entries = 0;
+    old_entries = 0;
+    if (s_lock == nullptr || count > TOTP_TOKENS_MAX)
+        return;
+    lock_t lock;
+    auth_totp_plan_t plan{};
+    const esp_err_t planned = plan_replace(tokens, now_only, count, keep_others, plan, nullptr, nullptr);
+    if (planned != ESP_OK && planned != ESP_ERR_NVS_NOT_ENOUGH_SPACE)
+        return; // refused before (totp_store_replace_check())
+    // The tokens stored before the settings (each in its own slot, as if it changed, or in a free one with its mark); the
+    // tokens stored after the save take the room of the tokens erased then
+    for (size_t k = 0; k < count; ++k)
+    {
+        if (plan.after_save[k] || plan.slot_of[k] < 0)
+            continue;
+        new_entries += nvs_entries_for(sizeof(record_t));
+        if (s_table->token[plan.slot_of[k]].magic == MAGIC)
+            old_entries += (sizeof(record_t) + 31) / 32 + 2;
+        else
+            new_entries += 1;
+    }
+}
+
+esp_err_t totp_store_replace(const auth_totp_token_t *tokens, const bool *now_only, size_t count, bool keep_others, bool *changed)
+{
+    if (changed != nullptr)
+        *changed = false;
+    if (s_lock == nullptr)
+        return ESP_ERR_INVALID_STATE;
+    if (count > TOTP_TOKENS_MAX)
+        return ESP_ERR_NO_MEM;
+    lock_t lock;
+    auth_totp_plan_t plan{};
+    esp_err_t err = plan_replace(tokens, now_only, count, keep_others, plan, nullptr, nullptr);
+    if (err != ESP_OK)
+        return err;
+    size_t written = 0;
+    for (size_t k = 0; k < count; ++k)
+    {
+        if (plan.after_save[k])
+            continue; // the slot of a token the list deletes: totp_store_finish_replace()
+        const size_t i = static_cast<size_t>(plan.slot_of[k]);
+        record_t &slot = s_table->token[i];
+        // The token of the file, with what the device knows of the same key since (auth_totp_merge(): a used code or
+        // recovery code stays used)
+        auth_totp_token_t t = tokens[k];
+        const secret_wipe_t wipe_t(&t, sizeof(t));
+        if (slot.magic == MAGIC)
+        {
+            auth_totp_token_t stored{};
+            const secret_wipe_t wipe_stored(&stored, sizeof(stored));
+            token_of(slot, stored);
+            auth_totp_merge(stored, t);
+        }
+        record_t r{};
+        const secret_wipe_t wipe_r(&r, sizeof(r)); // the key and the hashes of the recovery codes, at every exit
+        r.magic = MAGIC;
+        snprintf(r.user, sizeof(r.user), "%s", t.user);
+        memcpy(r.secret, t.secret, sizeof(r.secret));
+        memcpy(r.salt, t.salt, sizeof(r.salt));
+        memcpy(r.hashes, t.hashes, sizeof(r.hashes));
+        r.created_s = t.created_s;
+        r.last_used_s = t.last_used_s;
+        r.last_step = t.last_step;
+        r.crc = crc_of(r);
+        if (memcmp(&slot, &r, sizeof(r)) == 0)
+            continue; // the same token (the round trip of an export)
+        record_t previous = slot; // for a failed store
+        const secret_wipe_t wipe_previous(&previous, sizeof(previous));
+        slot = r;
+        err = save(i);
+        if (err != ESP_OK)
+        {
+            slot = previous;
+            ESP_LOGW(TAG, "TOTP: the token of '%s' could not be stored (%s)", t.user, esp_err_to_name(err));
+            return err;
+        }
+        ++written;
+        if (changed != nullptr)
+            *changed = true;
+    }
+    ESP_LOGI(TAG, "TOTP: tokens of a configuration file stored (%u in the list, %u written)", static_cast<unsigned>(count),
+             static_cast<unsigned>(written));
+    return ESP_OK;
+}
+
+esp_err_t totp_store_finish_replace(const auth_totp_token_t *tokens, size_t count, bool *changed)
+{
+    if (changed != nullptr)
+        *changed = false;
+    if (s_lock == nullptr)
+        return ESP_ERR_INVALID_STATE;
+    lock_t lock;
+    size_t erased = 0;
+    size_t written = 0;
+    esp_err_t result = ESP_OK;
+    // The tokens of users not in the list
+    for (size_t i = 0; i < TOTP_TOKENS_MAX; ++i)
+    {
+        record_t &r = s_table->token[i];
+        if (r.magic != MAGIC || auth_totp_list_has(tokens, count, r.user))
+            continue;
+        const esp_err_t err = erase(i);
+        if (err != ESP_OK)
+        {
+            // Still in use: its record is in NVS. The others are tried all the same.
+            ESP_LOGW(TAG, "TOTP: the token %u could not be erased in NVS (%s)", static_cast<unsigned>(i), esp_err_to_name(err));
+            result = err;
+            continue;
+        }
+        mbedtls_platform_zeroize(&r, sizeof(r));
+        ++erased;
+        if (changed != nullptr)
+            *changed = true;
+    }
+    // The tokens of the list that waited for those slots (never admin's or the importing user's while their code is
+    // required: auth_totp_plan()); the slot of a lost token stays its own
+    for (size_t k = 0; k < count; ++k)
+    {
+        if (find(tokens[k].user) != nullptr || lost(tokens[k].user))
+            continue;
+        size_t i = 0;
+        while (i < TOTP_TOKENS_MAX && (s_table->token[i].magic == MAGIC || s_lost[i]))
+            ++i;
+        if (i == TOTP_TOKENS_MAX)
+        {
+            ESP_LOGW(TAG, "TOTP: no slot for the token of '%s' (a token could not be erased)", tokens[k].user);
+            result = ESP_ERR_NO_MEM;
+            continue;
+        }
+        record_t &slot = s_table->token[i];
+        slot = record_t{};
+        slot.magic = MAGIC;
+        snprintf(slot.user, sizeof(slot.user), "%s", tokens[k].user);
+        memcpy(slot.secret, tokens[k].secret, sizeof(slot.secret));
+        memcpy(slot.salt, tokens[k].salt, sizeof(slot.salt));
+        memcpy(slot.hashes, tokens[k].hashes, sizeof(slot.hashes));
+        slot.created_s = tokens[k].created_s;
+        slot.last_used_s = tokens[k].last_used_s;
+        slot.last_step = tokens[k].last_step;
+        const esp_err_t err = save(i);
+        if (err != ESP_OK)
+        {
+            mbedtls_platform_zeroize(&slot, sizeof(slot)); // the slot was free
+            ESP_LOGW(TAG, "TOTP: the token of '%s' could not be stored (%s)", tokens[k].user, esp_err_to_name(err));
+            result = err;
+            continue;
+        }
+        ++written;
+        if (changed != nullptr)
+            *changed = true;
+    }
+    if (erased > 0 || written > 0)
+        ESP_LOGI(TAG, "TOTP: configuration file: %u tokens of users not in it deleted, %u stored in their slots", static_cast<unsigned>(erased),
+                 static_cast<unsigned>(written));
+    return result;
 }

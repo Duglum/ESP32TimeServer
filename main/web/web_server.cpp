@@ -8,6 +8,9 @@
 // esp_https_server) so that the source address allow-list is checked before the TLS handshake.
 
 #include "web_server.h"
+#include "web_tls_pair.h" // web_tls_nvs_entries_max(): the NVS room of an import
+#include "web/config_limits.h"
+#include "auth/auth_transfer.h"
 #include "auth/radius_task.h"
 #include "auth/totp_store.h"
 #include "core/json_reply.h"
@@ -77,15 +80,13 @@ namespace
     constexpr uint16_t HTTPS_PORT = 443;
     constexpr size_t MAX_SOCKETS = 3;
     constexpr size_t MAX_BODY = 4096;
-    // Apply and Save: every setting of the page, with an MQTT CA certificate of up to 4096 characters and the logins
-    // (two RADIUS servers with DNS names of up to 253 characters, about 1.3 kB)
-    constexpr size_t SETTINGS_BODY_MAX = 14336;
-    // /api/tls: the own certificate chain and key with JSON escapes and the other fields
-    constexpr size_t TLS_BODY_MAX = WEB_TLS_CERT_PEM_MAX + WEB_TLS_KEY_PEM_MAX + 1024;
-    // Configuration files (import): a complete settings set with the secrets, the allow-list and the information
-    // fields, formatted (about 4 kB, and up to 4.2 kB more with the MQTT CA certificate), plus the own TLS certificate
-    // and key
-    constexpr size_t CONFIG_BODY_MAX = 14336 + TLS_BODY_MAX;
+    // The body limits of web/config_limits.h (Apply and Save, /api/tls, the import of a configuration file)
+    constexpr size_t SETTINGS_BODY_MAX = WEB_SETTINGS_BODY_MAX;
+    constexpr size_t TLS_BODY_MAX = WEB_TLS_BODY_MAX;
+    constexpr size_t CONFIG_BODY_MAX = WEB_CONFIG_BODY_MAX;
+    // The 507 of an import whose writes do not fit in NVS (checked before the first write; the same text in
+    // ESP32-ConsoleServer and ESP32-WebTherm)
+    constexpr char IMPORT_ROOM_MESSAGE[] = "The data of the file do not fit in NVS (with the room for writing the settings again): nothing was stored";
     // Marker and format version of a configuration file (export and import, /api/config)
     constexpr char CONFIG_MARKER[] = "timeserver_config";
     constexpr int CONFIG_FORMAT = 1;
@@ -95,7 +96,7 @@ namespace
     // request (headers, body, the discarded rest of a refused body and the answer). The time between requests is
     // spent in httpd's select() and does not count, nor does the time a handler computes. A real client needs a few
     // round trips for the handshake and, on the local network, far less than a second for the largest request (a
-    // configuration file of up to CONFIG_BODY_MAX = 27648 bytes) or answer (130 kB of i18n.js, a core dump of up to
+    // configuration file of up to CONFIG_BODY_MAX = 34816 bytes) or answer (130 kB of i18n.js, a core dump of up to
     // 128 kB: a client that takes it in at less than about 9 kB/s is closed); 15 s is 3 socket waits, as read_json()
     // allows.
     constexpr int64_t HANDSHAKE_WAIT_US = 5LL * 1000000LL;
@@ -544,11 +545,14 @@ namespace
     // stack in parse_value; CONFIG_CJSON_NESTING_LIMIT is 1000 by default, far more than the server task stack holds)
     // and allocates a node of about 64 bytes per value. Without this check a small body such as "[[[[..." would
     // overflow the stack of the server task (before any login), and "[0,0,0,..." of 8 kB would take about 250 kB of
-    // heap. The requests of the page nest at most 3 levels deep; a complete configuration file has about 200 separators.
+    // heap. The requests of the page nest at most 3 levels deep; a complete configuration file has about 260 separators
+    // without its password and TOTP tokens, which add up to AUTH_CONFIG_SEPARATORS (217 with 9 tokens: 23 per token);
+    // an import (after the login) takes that many more.
     constexpr int JSON_MAX_DEPTH = 8;
-    constexpr size_t JSON_MAX_SEPARATORS = 512; // ',' and ':' outside strings: about one per value
+    constexpr size_t JSON_MAX_SEPARATORS = WEB_JSON_MAX_SEPARATORS; // ',' and ':' outside strings: about one per value
+    constexpr size_t CONFIG_JSON_MAX_SEPARATORS = WEB_CONFIG_JSON_MAX_SEPARATORS;
 
-    bool json_shape_ok(const char *text, size_t length)
+    bool json_shape_ok(const char *text, size_t length, size_t max_separators)
     {
         int depth = 0;
         size_t separators = 0;
@@ -580,7 +584,7 @@ namespace
                 break;
             case ',':
             case ':':
-                if (++separators > JSON_MAX_SEPARATORS)
+                if (++separators > max_separators)
                     return false;
                 break;
             default:
@@ -593,7 +597,7 @@ namespace
     // Reads the JSON body (at most max bytes). Returns nullptr and sends the error response on failure. The body may
     // hold passwords, keys or a whole settings set: its block is zeroed at every exit (sys/secret.h), and so is every
     // block of the tree when it is deleted (the free function of cJSON, sys/cjson_mem.cpp).
-    cJSON *read_json(httpd_req_t *req, size_t max = MAX_BODY)
+    cJSON *read_json(httpd_req_t *req, size_t max = MAX_BODY, size_t max_separators = JSON_MAX_SEPARATORS)
     {
         if (req->content_len == 0 || req->content_len > max)
         {
@@ -621,7 +625,7 @@ namespace
             received += static_cast<size_t>(ret);
         }
         body[received] = '\0';
-        if (!json_shape_ok(body, received))
+        if (!json_shape_ok(body, received, max_separators))
         {
             secret_free(body);
             send_error(req, "400 Bad Request", "Request body nested too deeply or with too many values");
@@ -1575,7 +1579,9 @@ namespace
 
     // The local password of the page can only be switched off in a session that RADIUS logged in: a wrong RADIUS
     // setting cannot lock the administrator out (Apply without Save is undone by a restart as well)
-    bool login_change_allowed(const char *token, const web_settings_t &running, const web_settings_t &candidate, char *err, size_t err_size)
+    // check_totp false: the import, which checks the TOTP tokens with those of its file (auth_import_totp_check())
+    bool login_change_allowed(const char *token, const web_settings_t &running, const web_settings_t &candidate, char *err, size_t err_size,
+                              bool check_totp = true)
     {
         bool radius = false;
         bool totp = false;
@@ -1584,7 +1590,9 @@ namespace
             snprintf(err, err_size, "The local password can only be switched off in a session that was logged in by RADIUS.");
             return false;
         }
-        if (candidate.web_login.totp_local && !running.web_login.totp_local && !totp_store_has(AUTH_WEB_LOCAL_USER))
+        // Whatever the settings in use say: the second factor of admin is never required without its token (a token
+        // that was lost, or a state an earlier import or Apply without Save left)
+        if (check_totp && candidate.web_login.totp_local && !totp_store_has(AUTH_WEB_LOCAL_USER))
         {
             snprintf(err, err_size, "Set up a TOTP token for admin first: the local login would be impossible without it.");
             return false;
@@ -2275,21 +2283,32 @@ namespace
         if (cJSON_IsString(user) && strlen(user->valuestring) < sizeof(name))
             snprintf(name, sizeof(name), "%s", user->valuestring);
         cJSON_Delete(root);
-        web_settings_t *running = big_new<web_settings_t>();
-        if (running == nullptr)
+        // The settings in use and the saved ones: a restart (also after Apply without Save) loads the saved ones
+        struct both_t
+        {
+            web_settings_t running, saved;
+        };
+        both_t *both = big_new<both_t>();
+        if (both == nullptr)
             return send_error(req, "503 Service Unavailable", "Out of memory");
-        web_settings_get_running(*running);
-        const web_login_settings_t methods = running->web_login;
-        big_delete(running);
+        web_settings_get_running(both->running);
+        bool saved_no_memory = false;
+        bool saved_unreadable = false;
+        const bool saved = web_settings_get_saved(both->saved, &saved_no_memory, &saved_unreadable); // nothing saved: the defaults (off)
+        const bool local_required = both->running.web_login.totp_local || (saved && both->saved.web_login.totp_local);
+        const bool radius_required = both->running.web_login.totp_radius || (saved && both->saved.web_login.totp_radius);
+        big_delete(both);
+        if (saved_no_memory || saved_unreadable)
+            return send_error(req, "503 Service Unavailable", saved_no_memory ? "Out of memory" : "The saved settings cannot be read");
         char own[WEB_SESSION_USER_SIZE] = "";
         bool radius = false;
         bool totp = false;
         web_auth_session_login(token, own, sizeof(own), radius, totp);
         // No lock-out: the token of the local user while the second factor is required for it, and the own token
-        // while it is required for the own login
-        if (strcmp(name, AUTH_WEB_LOCAL_USER) == 0 && methods.totp_local)
-            return send_error(req, "409 Conflict", "Switch off \"Required for the local user\" first: admin could not log in without the token");
-        if (strcmp(name, own) == 0 && (radius ? methods.totp_radius : methods.totp_local))
+        // while it is required for the own login, in the settings in use or the saved ones
+        if (strcmp(name, AUTH_WEB_LOCAL_USER) == 0 && local_required)
+            return send_error(req, "409 Conflict", "Switch off \"Required for the local user\" first (in use and saved): admin could not log in without the token");
+        if (strcmp(name, own) == 0 && (radius ? radius_required : local_required))
             return send_error(req, "409 Conflict", "Your own token cannot be deleted while the second factor is required for your login");
         if (!totp_store_remove(name))
             return send_error(req, "404 Not Found", "No token for this user");
@@ -3541,6 +3560,12 @@ namespace
     }
 
     // ---- Configuration file ----
+    // The TOTP tokens of a configuration file (auth/auth_transfer.h)
+    struct config_tokens_t
+    {
+        auth_totp_token_t token[TOTP_TOKENS_MAX];
+    };
+
     // Export: the settings in use (secrets included) and the allow-list as a JSON file. A read that carries secrets:
     // besides the session it needs the CSRF header, which a page of another site cannot set, and a browser that sends
     // Sec-Fetch-Site must say same-origin.
@@ -3595,6 +3620,23 @@ namespace
             cJSON_AddStringToObject(tls, "certificate", web_tls_own_certificate_pem());
             cJSON_AddStringToObject(tls, "key", web_tls_own_key_pem());
         }
+        // The local password as stored (its PBKDF2 record, or the default) and the TOTP tokens with their keys
+        // (auth/auth_transfer.h). A lost password is left out: an import of the file keeps the password then.
+        auth_password_t password{};
+        const secret_wipe_t wipe_password(&password, sizeof(password));
+        if (web_auth_password_export(password))
+            json_object_add(root, AUTH_PASSWORD_MEMBER, auth_password_json(password));
+        config_tokens_t *tokens = big_new<config_tokens_t>(); // about 2.6 kB: not on the server task stack
+        if (tokens == nullptr)
+        {
+            cJSON_Delete(root);
+            return send_out_of_memory(req);
+        }
+        cJSON *totp = cJSON_AddArrayToObject(root, AUTH_TOKENS_MEMBER);
+        const size_t token_count = totp_store_export(tokens->token, TOTP_TOKENS_MAX);
+        for (size_t i = 0; i < token_count; ++i)
+            json_array_add(totp, auth_totp_token_json(tokens->token[i]));
+        big_delete(tokens); // zeroed: the keys of the tokens
         char *text = cJSON_Print(root);
         cJSON_Delete(root);
         if (text == nullptr || cjson_mem_failed()) // not a file with a setting missing
@@ -3625,7 +3667,7 @@ namespace
             return ESP_OK;
         if (s_pending->active)
             return send_error(req, "409 Conflict", "Confirm or wait for the pending network change first");
-        cJSON *root = read_json(req, CONFIG_BODY_MAX);
+        cJSON *root = read_json(req, CONFIG_BODY_MAX, CONFIG_JSON_MAX_SEPARATORS);
         if (root == nullptr)
             return ESP_OK;
 
@@ -3633,6 +3675,12 @@ namespace
         {
             web_settings_t running, defaults, candidate;
             web_allow_entry_t entries[WEB_ALLOW_LIST_MAX];
+            web_settings_t saved;     // the saved settings (web_login.totp_local: the lock-out rules)
+            auth_password_t password; // "web_password" of the file
+            config_tokens_t tokens;   // "totp_tokens" of the file
+            size_t token_count;
+            bool now_only[TOTP_TOKENS_MAX]; // tokens stored before the settings in any case (auth_totp_plan())
+            char current[WEB_PASSWORD_MAX_LEN + 1]; // "current_password" of the request (not of the file)
         };
         sets_t *sets = big_new<sets_t>();
         if (sets == nullptr)
@@ -3727,6 +3775,26 @@ namespace
             free(tls_key);
             tls_cert = tls_key = nullptr;
         };
+        // "web_password", "totp_tokens" (optional: a file without them keeps the password or the tokens) and
+        // "current_password", which the page adds when it is typed (as /api/password needs the current one). That one is
+        // only looked at when the file changes the password (below): copied here as it is, refused nowhere else.
+        const cJSON *password_item = ok ? cJSON_GetObjectItemCaseSensitive(root, AUTH_PASSWORD_MEMBER) : nullptr;
+        const cJSON *tokens_item = ok ? cJSON_GetObjectItemCaseSensitive(root, AUTH_TOKENS_MEMBER) : nullptr;
+        const bool has_password = password_item != nullptr;
+        const bool has_tokens = tokens_item != nullptr;
+        if (ok && has_password)
+            ok = auth_password_from_json(password_item, sets->password, err, sizeof(err));
+        if (ok && has_tokens)
+            ok = auth_totp_tokens_from_json(tokens_item, sets->tokens.token, TOTP_TOKENS_MAX, sets->token_count, err, sizeof(err));
+        // A last_step after the time step of now refuses every code of the token (only while the clock is set)
+        size_t late = 0;
+        if (ok && has_tokens && !auth_totp_steps_valid(sets->tokens.token, sets->token_count, totp_store_time_ok() ? time(nullptr) : 0, late))
+        {
+            snprintf(err, sizeof(err), "Configuration file: TOTP token %u: last_step is later than the time step of now (every code would be refused)",
+                     static_cast<unsigned>(late + 1));
+            ok = false;
+        }
+        const auth_current_t current = auth_current_password_from_json(root, sets->current, sizeof(sets->current));
         cJSON_Delete(root);
         web_tls_info_t *tls_info = ok && tls_own ? big_new<web_tls_info_t>() : nullptr;
         if (ok && tls_own && tls_info == nullptr)
@@ -3737,7 +3805,7 @@ namespace
         }
         // The certificate is checked with the rest, before anything is applied
         if (!ok || !settings_valid(sets->candidate, err, sizeof(err)) ||
-            !login_change_allowed(token, sets->running, sets->candidate, err, sizeof(err)) ||
+            !login_change_allowed(token, sets->running, sets->candidate, err, sizeof(err), false) ||
             (tls_own && !web_tls_check_own(tls_cert, tls_key, *tls_info, err, sizeof(err))))
         {
             big_delete(tls_info);
@@ -3746,11 +3814,174 @@ namespace
             return send_error(req, no_memory ? "503 Service Unavailable" : "400 Bad Request", err);
         }
         big_delete(tls_info);
-        // The allow-list first: it is refused when it would lock out the address of this request
+        // The password and the TOTP tokens: checked before anything is stored. A change of the network settings is
+        // applied, not saved, until it is confirmed: the tokens of users not in the file are kept until then.
+        const bool network_changed = web_settings_network_differs(sets->candidate, sets->running);
+        const char *refused_status = nullptr;
+        bool saved_no_memory = false;
+        bool saved_unreadable = false;
+        const bool saved = web_settings_get_saved(sets->saved, &saved_no_memory, &saved_unreadable);
+        if (saved_no_memory || saved_unreadable) // not "nothing saved": its web_login is not known
+        {
+            free_tls();
+            big_delete(sets);
+            return send_error(req, "503 Service Unavailable", saved_no_memory ? "Out of memory" : "The saved settings cannot be read");
+        }
+        {
+            char own[WEB_SESSION_USER_SIZE] = "";
+            bool session_radius = false;
+            bool session_totp = false;
+            web_auth_session_login(token, own, sizeof(own), session_radius, session_totp);
+            auth_import_facts_t facts{};
+            facts.running_totp_local = sets->running.web_login.totp_local;
+            facts.running_totp_radius = sets->running.web_login.totp_radius;
+            facts.saved_totp_local = saved && sets->saved.web_login.totp_local; // nothing saved: the defaults (off)
+            facts.saved_totp_radius = saved && sets->saved.web_login.totp_radius;
+            facts.candidate_totp_local = sets->candidate.web_login.totp_local;
+            facts.candidate_totp_radius = sets->candidate.web_login.totp_radius;
+            facts.file_has_tokens = has_tokens;
+            facts.file_has_admin = has_tokens && auth_totp_list_has(sets->tokens.token, sets->token_count, AUTH_WEB_LOCAL_USER);
+            facts.device_has_admin = totp_store_has(AUTH_WEB_LOCAL_USER);
+            facts.session_radius = session_radius;
+            facts.file_has_session_user = has_tokens && auth_totp_list_has(sets->tokens.token, sets->token_count, own);
+            facts.device_has_session_user = own[0] != '\0' && totp_store_has(own);
+            // The tokens of admin and of the own user while their code is required: stored before the settings, never in
+            // the slot of a token that is deleted after the settings are saved
+            for (size_t k = 0; k < sets->token_count; ++k)
+                sets->now_only[k] = (strcmp(sets->tokens.token[k].user, AUTH_WEB_LOCAL_USER) == 0 && auth_import_admin_code_required(facts)) ||
+                                    (own[0] != '\0' && strcmp(sets->tokens.token[k].user, own) == 0 && auth_import_own_code_required(facts));
+            switch (auth_import_totp_check(facts))
+            {
+            case auth_import_refusal_t::none:
+                break;
+            case auth_import_refusal_t::admin_token_needed:
+                refused_status = "400 Bad Request";
+                snprintf(err, sizeof(err), "Set up a TOTP token for admin first: the local login would be impossible without it.");
+                break;
+            case auth_import_refusal_t::admin_token_missing:
+                refused_status = "400 Bad Request";
+                snprintf(err, sizeof(err), "Configuration file: web_login.totp_local requires a TOTP code for admin, but the list totp_tokens has no token for admin");
+                break;
+            case auth_import_refusal_t::admin_token_in_use:
+                refused_status = "409 Conflict";
+                snprintf(err, sizeof(err), "The file has no TOTP token for admin: switch off \"Required for the local user\" first (in use and saved), admin could not log in without the token");
+                break;
+            case auth_import_refusal_t::own_token_in_use:
+                refused_status = "409 Conflict";
+                snprintf(err, sizeof(err), "The file has no TOTP token for your user: your own token cannot be deleted while the second factor is required for your login");
+                break;
+            }
+        }
+        if (refused_status == nullptr && has_tokens)
+        {
+            size_t bad = 0;
+            auth_totp_plan_result_t why = auth_totp_plan_result_t::ok;
+            const esp_err_t check = totp_store_replace_check(sets->tokens.token, sets->now_only, sets->token_count, network_changed, &bad, &why);
+            if (check == ESP_ERR_INVALID_STATE)
+            {
+                refused_status = "409 Conflict";
+                snprintf(err, sizeof(err), "Configuration file: TOTP token %u: the stored token of this user was lost, a new one needs an erase of NVS over the USB port",
+                         static_cast<unsigned>(bad + 1));
+            }
+            else if (check == ESP_ERR_NVS_NOT_ENOUGH_SPACE)
+            {
+                refused_status = "507 Insufficient Storage";
+                snprintf(err, sizeof(err), "%s", IMPORT_ROOM_MESSAGE); // the room check of the tokens alone
+            }
+            else if (check != ESP_OK && why == auth_totp_plan_result_t::no_slot_now)
+            {
+                refused_status = "507 Insufficient Storage";
+                snprintf(err, sizeof(err), "Configuration file: TOTP token %u: no free slot before the settings are saved, and a TOTP code is required for its user: first delete the TOTP token of a user who is not in the file",
+                         static_cast<unsigned>(bad + 1));
+            }
+            else if (check != ESP_OK)
+            {
+                refused_status = "507 Insufficient Storage";
+                snprintf(err, sizeof(err), network_changed ? "Configuration file: TOTP token %u: no free slot while the tokens of users not in the file are kept (the network settings change: import the file again once they are saved)"
+                                                           : "Configuration file: TOTP token %u: no free slot (the slots of lost tokens stay theirs)",
+                         static_cast<unsigned>(bad + 1));
+            }
+        }
+        // A record of the default password is the default password (its warning stays right); then the same record as the
+        // one in use changes nothing and needs no current password
+        if (refused_status == nullptr && has_password && !web_auth_password_default_hash(sets->password))
+        {
+            refused_status = "500 Internal Server Error"; // nothing written
+            snprintf(err, sizeof(err), "The password of the file could not be checked");
+        }
+        const bool password_changes = has_password && !web_auth_password_same(sets->password);
+        if (refused_status == nullptr && has_password && web_auth_password_lost())
+        {
+            refused_status = "409 Conflict";
+            snprintf(err, sizeof(err), "The stored password was lost: an import cannot replace it (erase NVS over the USB port, see the README)");
+        }
+        struct sockaddr_storage peer{};
+        peer_address(req, peer, false);
+        // The allow-list of the file must allow this request's address (web_auth_set_allow_list() checks it again)
+        if (refused_status == nullptr && has_allow && !web_auth_allow_list_allows(sets->entries, allow_count, peer))
+        {
+            refused_status = "409 Conflict";
+            snprintf(err, sizeof(err), "Refused: the allow-list of the file does not allow your own address");
+        }
+        // NVS has room for every write of the import (allow-list, own TLS pair, password, the TOTP tokens stored before
+        // the settings) and afterwards for writing the settings: checked before the first write
+        if (refused_status == nullptr)
+        {
+            auth_nvs_write_t writes[4] = {};
+            size_t n = 0;
+            if (has_allow)
+                web_auth_allow_list_nvs(writes[n].new_entries, writes[n].old_entries), ++n;
+            if (has_tls)
+                web_tls_set_nvs(tls_own, tls_cert, tls_key, writes[n].new_entries, writes[n].old_entries), ++n;
+            if (password_changes)
+                web_auth_password_nvs(sets->password, writes[n].new_entries, writes[n].old_entries), ++n;
+            if (has_tokens)
+                totp_store_replace_nvs(sets->tokens.token, sets->now_only, sets->token_count, network_changed, writes[n].new_entries,
+                                       writes[n].old_entries),
+                    ++n;
+            nvs_stats_t stats{};
+            const size_t needed = auth_import_nvs_needed(writes, n, web_tls_nvs_entries_max(web_settings_stored_size()));
+            if (nvs_get_stats(nullptr, &stats) == ESP_OK && stats.available_entries < needed)
+            {
+                refused_status = "507 Insufficient Storage";
+                ESP_LOGW(TAG, "Web admin: the import needs %u free NVS entries, %u are free", static_cast<unsigned>(needed),
+                         static_cast<unsigned>(stats.available_entries));
+                snprintf(err, sizeof(err), "%s", IMPORT_ROOM_MESSAGE);
+            }
+        }
+        // Last, so that a wrong current password is counted only for an import that would be done otherwise
+        if (refused_status == nullptr && password_changes)
+        {
+            if (web_auth_login_wait_seconds(peer) > 0)
+            {
+                refused_status = "429 Too Many Requests";
+                snprintf(err, sizeof(err), "Too many failed password checks, please wait");
+            }
+            else if (current == auth_current_t::invalid)
+            {
+                refused_status = "400 Bad Request"; // not counted
+                snprintf(err, sizeof(err), "current_password: a text of at most 128 characters expected");
+            }
+            else if (current == auth_current_t::missing)
+            {
+                refused_status = "403 Forbidden"; // not counted
+                snprintf(err, sizeof(err), "The file changes the password of this page: type the current password");
+            }
+            else if (!web_auth_verify_current_password(peer, sets->current, strlen(sets->current)))
+            {
+                refused_status = "403 Forbidden"; // counted
+                snprintf(err, sizeof(err), "Wrong current password");
+            }
+        }
+        if (refused_status != nullptr)
+        {
+            free_tls();
+            big_delete(sets);
+            return send_error(req, refused_status, err);
+        }
+        // The allow-list first (its refusal of this request's address was decided above)
         if (has_allow)
         {
-            struct sockaddr_storage peer{};
-            peer_address(req, peer, false);
             const esp_err_t result = web_auth_set_allow_list(sets->entries, allow_count, peer);
             if (result != ESP_OK)
             {
@@ -3776,7 +4007,47 @@ namespace
             tls_changed = strcmp(identity.fingerprint, s_identity.fingerprint) != 0;
             use_identity(identity);
         }
-        const bool network_changed = web_settings_network_differs(sets->candidate, sets->running);
+        // A failure from here on: the answer says whether the password and the TOTP tokens of the file are in use
+        // already. After a change of the certificate the connections are closed as well: they would keep the old
+        // certificate while the page reloads over new ones (seen in ESP32-ConsoleServer).
+        bool password_changed = false;
+        bool tokens_changed = false;
+        // Tokens of users not in the file that a change of the network settings keeps for now (the warning of the answer)
+        const bool others_kept = has_tokens && network_changed && totp_store_has_others(sets->tokens.token, sets->token_count);
+        const auto fail_stored = [&](const char *message, esp_err_t cause) {
+            big_delete(sets);
+            const bool no_memory = cause == ESP_ERR_NO_MEM; // 503, as every answer that lacked memory
+            cJSON *reply = cJSON_CreateObject();
+            cJSON_AddStringToObject(reply, "error", no_memory ? "Out of memory" : message);
+            cJSON_AddBoolToObject(reply, "password_changed", password_changed);
+            cJSON_AddBoolToObject(reply, "totp_tokens_changed", tokens_changed);
+            const esp_err_t send_err = send_json(req, no_memory ? "503 Service Unavailable" : "500 Internal Server Error", reply);
+            if (tls_changed)
+                httpd_queue_work(s_server, close_sessions_work, nullptr);
+            return send_err;
+        };
+        // The password, then the tokens of the file: both before the settings, which may require them (the checks
+        // above). The other sessions end when the password changes (as /api/password). The tokens of users not in the
+        // file are deleted only once the settings are saved (below).
+        if (password_changes)
+        {
+            const esp_err_t result = web_auth_import_password(sets->password, token);
+            if (result != ESP_OK)
+            {
+                ESP_LOGW(TAG, "Web admin: the imported password could not be stored (%s)", esp_err_to_name(result));
+                return fail_stored("The password could not be stored", result);
+            }
+            password_changed = true;
+        }
+        if (has_tokens)
+        {
+            const esp_err_t result = totp_store_replace(sets->tokens.token, sets->now_only, sets->token_count, network_changed, &tokens_changed);
+            if (result != ESP_OK)
+            {
+                snprintf(err, sizeof(err), "The TOTP tokens could not be stored (%s)", esp_err_to_name(result));
+                return fail_stored(err, result);
+            }
+        }
         const bool restart = web_settings_restart_fields_differ(sets->candidate, sets->running);
         esp_err_t write_err = ESP_OK;
         const char *message = nullptr;
@@ -3802,14 +4073,18 @@ namespace
             message = restart ? "Configuration imported and saved. The device restarts with it." : "Configuration imported and saved.";
         }
         if (write_err != ESP_OK)
+            return fail_stored("Settings could not be written to NVS", write_err); // the certificate, password and tokens are stored
+        // The tokens of users not in the file: deleted now that the settings of the file are saved, and the tokens of the
+        // file that wait for their slots stored. Not while a change of the network settings waits: a restart before they
+        // are saved (also the one when they are not confirmed) loads the saved settings, which may require a token the
+        // file would delete (the plan used no such slot then).
+        bool tokens_complete = true;
+        const bool tokens_kept = has_tokens && network_changed && others_kept; // a stored user is missing from the file
+        if (has_tokens && !network_changed)
         {
-            big_delete(sets);
-            const esp_err_t send_err = send_error(req, "500 Internal Server Error", "Settings could not be written to NVS");
-            // The certificate is stored and in use already: the connections are closed as after a complete import, or
-            // they would keep the old certificate while the page reloads over new ones (seen in ESP32-ConsoleServer)
-            if (tls_changed)
-                httpd_queue_work(s_server, close_sessions_work, nullptr);
-            return send_err;
+            bool deleted = false;
+            tokens_complete = totp_store_finish_replace(sets->tokens.token, sets->token_count, &deleted) == ESP_OK;
+            tokens_changed = tokens_changed || deleted;
         }
         if (!restart)
         {
@@ -3822,8 +4097,8 @@ namespace
                 web_settings_end_oneshot(); // saved and in use: the next restart loads the same values
         }
         big_delete(sets); // zeroed: no secrets left on the heap
-        ESP_LOGI(TAG, "Web admin: configuration imported%s%s", network_changed ? " (network: waiting for the confirmation)" : "",
-                 restart ? ", restarting" : "");
+        ESP_LOGI(TAG, "Web admin: configuration imported%s%s%s%s", network_changed ? " (network: waiting for the confirmation)" : "",
+                 restart ? ", restarting" : "", password_changed ? ", password changed" : "", tokens_changed ? ", TOTP tokens changed" : "");
 
         cJSON *reply = cJSON_CreateObject();
         cJSON_AddBoolToObject(reply, "ok", true);
@@ -3831,6 +4106,12 @@ namespace
         cJSON_AddBoolToObject(reply, "restart", restart);
         cJSON_AddBoolToObject(reply, "network_changed", network_changed);
         cJSON_AddBoolToObject(reply, "saved", !network_changed);
+        cJSON_AddBoolToObject(reply, "password_changed", password_changed);
+        cJSON_AddBoolToObject(reply, "totp_tokens_changed", tokens_changed);
+        if (!tokens_complete)
+            cJSON_AddStringToObject(reply, "warning", "The TOTP tokens could not all be replaced: check them under Security");
+        else if (tokens_kept)
+            cJSON_AddStringToObject(reply, "warning", "The TOTP tokens of users not in the file were kept: import the file again once the network settings are saved");
         if (!restart)
             add_confirm_info(reply);
         const esp_err_t send_err = send_json(req, "200 OK", reply);

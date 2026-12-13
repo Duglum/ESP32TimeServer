@@ -3,8 +3,8 @@
 //
 // The TOTP tokens (NVS namespace "totp", one blob per token "t0" ... "t8"): the second factor of the logins of the web
 // page, one token per user name (the local user "admin", RADIUS users). Each token has its key (20 random bytes, made
-// on the device), the time step last used (each code once) and 10 recovery codes (salted hashes; each once). Not in
-// the configuration file; erased by Reset to defaults. Thread safe.
+// on the device), the time step last used (each code once) and 10 recovery codes (salted hashes; each once). The
+// configuration file carries them (auth/auth_transfer.h); erased by Reset to defaults. Thread safe.
 //
 // The settings blob (about 7 kB) is written again by every Save and Apply with a restart: a new token is only stored
 // while NVS keeps room for that (totp_store_init's reserve). The nvs partition has 256 kB; a board that still has the
@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "auth/auth_transfer.h"
 #include "auth/totp.h"
 #include "esp_err.h"
 
@@ -70,3 +71,32 @@ bool totp_store_time_ok();
 bool totp_store_lost(const char *user);
 // The number of lost tokens (0: none)
 size_t totp_store_lost_count();
+
+// ---- The tokens in the configuration file (auth/auth_transfer.h) ----
+// Every stored token with its key and the hashes of its recovery codes (at most capacity); the count
+size_t totp_store_export(auth_totp_token_t *out, size_t capacity);
+// Whether totp_store_replace() can take the list (nothing is changed; the plan of auth_totp_plan()):
+// ESP_ERR_INVALID_STATE the token of a user of the list was lost (*bad: its index; nullptr allowed), ESP_ERR_NO_MEM
+// a token without a slot (*bad: the first one; *why (nullptr allowed): no_slot, or no_slot_now when a token of now_only
+// would have to wait for the slot of a deleted token; the slots of lost tokens stay theirs, and with keep_others the
+// slots of the tokens the list deletes are not free yet), ESP_ERR_NVS_NOT_ENOUGH_SPACE NVS lacks the room for the new
+// tokens and the reserve. now_only (nullptr: none): auth_totp_plan().
+esp_err_t totp_store_replace_check(const auth_totp_token_t *tokens, const bool *now_only, size_t count, bool keep_others, size_t *bad,
+                                   auth_totp_plan_result_t *why);
+// Whether a stored token's user is not in the list (the list deletes a token)
+bool totp_store_has_others(const auth_totp_token_t *tokens, size_t count);
+// The NVS entries (32 bytes) totp_store_replace() writes at most and frees at least (auth_import_nvs_needed())
+void totp_store_replace_nvs(const auth_totp_token_t *tokens, const bool *now_only, size_t count, bool keep_others, size_t &new_entries,
+                            size_t &old_entries);
+// The first step of replacing all tokens with the list (users unique, checked by auth_totp_tokens_from_json()), before
+// the settings: stores each token of the list whose slot in the plan is its own or a free one (a user keeps the slot of
+// its token). A token with the key of the stored one keeps what the device knows since (auth_totp_merge()); an
+// unchanged token is not written. The tokens of users not in the list stay, and the tokens that wait for their slots
+// are not stored yet, until totp_store_finish_replace(). Errors as totp_store_replace_check() or an NVS error; a
+// failure leaves the tokens written before it (the one that failed keeps its previous state). *changed (nullptr
+// allowed): a token was written.
+esp_err_t totp_store_replace(const auth_totp_token_t *tokens, const bool *now_only, size_t count, bool keep_others, bool *changed);
+// The second step, after the settings are saved: deletes every token whose user is not in the list (mark first), then
+// stores the tokens of the list that are not stored yet in the slots that became free. An NVS error: that token stays
+// (or is not stored), the others are done all the same. *changed (nullptr allowed): a token was deleted or stored.
+esp_err_t totp_store_finish_replace(const auth_totp_token_t *tokens, size_t count, bool *changed);

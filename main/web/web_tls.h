@@ -60,6 +60,9 @@ bool web_tls_check_own(const char *cert_pem, const char *key_pem, web_tls_info_t
 // own: stores the chain and key (checked again; cert_pem or key_pem nullptr or "" keeps the stored one) and uses them.
 // !own: uses the self-signed identity, the own data stays stored. Fills identity with the one in use now.
 bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_identity_t &identity, char *err, size_t err_size);
+// The NVS entries (32 bytes) web_tls_set() with the same arguments writes at most and frees at least (the import of a
+// configuration file checks the room of all its writes before the first one: auth_import_nvs_needed())
+void web_tls_set_nvs(bool own, const char *cert_pem, const char *key_pem, size_t &new_entries, size_t &old_entries);
 
 // What the stored own certificate contains (false when there is none), from its check at the start or when it was
 // stored; a key is always stored with it

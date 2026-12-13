@@ -714,8 +714,8 @@
           </div>
         </form>
         <h3 class="sub-heading">Configuration</h3>
-        <p class="hint first"><em>Export configuration</em> saves all settings in use, the allow-list and an own TLS certificate with its key as a JSON file; <em>Import configuration</em> loads such a file and replaces all settings and the allow-list at once. Not in the file: the password of this page, the key of the self-signed certificate and the TOTP tokens.</p>
-        <p class="callout">The file contains secrets in clear text (MQTT password, NTP and PTP keys, the shared secrets of the RADIUS servers, the key of an own TLS certificate): keep it as safe as a password.</p>
+        <p class="hint first"><em>Export configuration</em> saves all settings in use, the allow-list, an own TLS certificate with its key, the password of this page (as its stored salted hash) and the TOTP tokens with their keys and recovery codes as a JSON file; <em>Import configuration</em> loads such a file and replaces all of them at once, after a confirmation. Not in the file: the key of the self-signed certificate.</p>
+        <p class="callout">The file contains secrets in clear text (MQTT password, NTP and PTP keys, the shared secrets of the RADIUS servers, the key of an own TLS certificate, the keys of the TOTP tokens) and the hash of the password: keep it as safe as a password.</p>
         <div class="buttons left">
           <button type="button" id="config-export">Export configuration</button>
         </div>
@@ -723,7 +723,9 @@
           <label><span class="lt">Configuration file (.json)</span>
             <input type="file" id="config-file" accept=".json,application/json" required>
           </label>
-          <small class="note">The file is checked like <em>Apply</em> and saved; the device restarts if a setting needs it. Changed network settings have to be confirmed within 120 s and saved afterwards. A setting the file lacks gets its default; a file without an allow-list leaves the allow-list unchanged, a file without a TLS certificate the certificate.</small>
+          <label><span class="lt">Current password</span><input type="password" id="config-current" autocomplete="current-password" maxlength="128"></label>
+          <small class="note">The current password is only needed when the file changes the password of this page.</small>
+          <small class="note">The file is checked like <em>Apply</em> and saved; the device restarts if a setting needs it. Changed network settings have to be confirmed within 120 s and saved afterwards. A setting the file lacks gets its default; a file without an allow-list leaves the allow-list unchanged, a file without a TLS certificate the certificate, a file without a password the password and a file without TOTP tokens the tokens. A list of TOTP tokens replaces all tokens of the device.</small>
           <div class="buttons left">
             <button type="submit" id="config-import">Import configuration</button>
           </div>
@@ -896,7 +898,7 @@
               <strong id="totp-recovery-for"></strong>
               <ol class="mono recovery-list" id="totp-recovery-list"></ol>
             </div>
-            <p class="hint">The tokens and recovery codes are stored at once in NVS (not in the configuration file, erased by <em>Reset to defaults</em>); at most 9 tokens, and only while NVS keeps room for the settings (Diagnostics, NVS). The check boxes are part of the settings (<em>Apply</em>, <em>Save Settings</em>, export). Wrong codes count for the login lock-out like wrong passwords.</p>
+            <p class="hint">The tokens and recovery codes are stored at once in NVS (also in the configuration file, erased by <em>Reset to defaults</em>); at most 9 tokens, and only while NVS keeps room for the settings (Diagnostics, NVS). The check boxes are part of the settings (<em>Apply</em>, <em>Save Settings</em>, export). Wrong codes count for the login lock-out like wrong passwords.</p>
           </div>
           <form id="tls-form" class="span2 stack">
             <h3>TLS certificate of the web admin</h3>

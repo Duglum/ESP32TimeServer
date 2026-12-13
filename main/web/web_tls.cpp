@@ -974,6 +974,48 @@ bool web_tls_check_own(const char *cert_pem, const char *key_pem, web_tls_info_t
     return check(cert_pem, key_pem != nullptr && key_pem[0] != '\0' ? key_pem : s_own_key, info, err, err_size);
 }
 
+void web_tls_set_nvs(bool own, const char *cert_pem, const char *key_pem, size_t &new_entries, size_t &old_entries)
+{
+    new_entries = 1; // the mode
+    old_entries = 0;
+    if (!own)
+        return;
+    const char *cert = cert_pem != nullptr && cert_pem[0] != '\0' ? cert_pem : s_own_cert;
+    const char *key = key_pem != nullptr && key_pem[0] != '\0' ? key_pem : s_own_key;
+    if (cert == nullptr || key == nullptr)
+        return; // refused by web_tls_set()
+    const bool changed = s_own_differs || s_own_cert == nullptr || s_own_key == nullptr || strcmp(cert, s_own_cert) != 0 || strcmp(key, s_own_key) != 0;
+    if (!changed)
+        return; // the stored pair: nothing written
+    const size_t size = web_tls_pair_size(strlen(cert), strlen(key));
+    new_entries += web_tls_nvs_entries_max(size);
+    // What store_pair() writes besides the pair and what it erases, as room_for_pair() counts them; without them (an
+    // NVS item that cannot be read) only the pair, which store_pair() checks again
+    nvs_handle_t handle = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK)
+        return;
+    own_nvs_t o;
+    if (read_own(handle, o))
+    {
+        o.items.new_in = static_cast<uint8_t>((o.ocrt != nullptr && strcmp(o.ocrt, cert) == 0 ? 1 : 0) | (o.okey != nullptr && strcmp(o.okey, key) == 0 ? 2 : 0));
+        const web_tls_own_plan_t plan = web_tls_own_store(o.items);
+        for (int i = 0; i < 2; ++i)
+            if (i == 0 ? o.items.opair : o.items.opair2)
+                old_entries += web_tls_nvs_entries_min(o.pair_size[i]);
+        if (o.items.ocrt)
+            old_entries += web_tls_nvs_entries_min(o.ocrt_size);
+        if (o.items.okey == web_tls_okey_t::key)
+            old_entries += web_tls_nvs_entries_min(o.okey_size);
+        for (uint8_t i = 0; i < plan.count; ++i)
+            if (plan.steps[i] == web_tls_own_step_t::write_marker)
+                new_entries += web_tls_nvs_entries_max(WEB_TLS_OWN_MARKER_SIZE);
+            else if (plan.steps[i] == web_tls_own_step_t::copy_opair)
+                new_entries += web_tls_nvs_entries_max(o.pair_size[0]);
+    }
+    free_own(o);
+    nvs_close(handle);
+}
+
 bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_identity_t &identity, char *err, size_t err_size)
 {
     nvs_handle_t handle = 0;

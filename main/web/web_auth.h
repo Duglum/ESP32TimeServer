@@ -15,6 +15,7 @@
 #include "esp_err.h"
 
 struct sockaddr_storage;
+struct auth_password_t;
 
 static constexpr size_t WEB_SESSION_TOKEN_HEX_LEN = 64; // 256 bit
 static constexpr size_t WEB_CSRF_TOKEN_HEX_LEN = 64;
@@ -59,6 +60,30 @@ void web_auth_record_success(const sockaddr_storage &source);
 
 // ---- Password change: stored immediately, all other sessions are closed ----
 esp_err_t web_auth_set_password(const char *password, size_t length, const char *keep_session_token);
+
+// ---- The import of a configuration file: decided before anything is written ----
+// Whether the allow-list of a file allows the client (the check of web_auth_set_allow_list())
+bool web_auth_allow_list_allows(const web_allow_entry_t *entries, size_t count, const sockaddr_storage &client);
+// The NVS entries (32 bytes) that web_auth_set_allow_list() and web_auth_import_password() write at most and free at
+// least (auth_import_nvs_needed() of auth/auth_transfer.h)
+void web_auth_allow_list_nvs(size_t &new_entries, size_t &old_entries);
+void web_auth_password_nvs(const auth_password_t &in, size_t &new_entries, size_t &old_entries);
+
+// ---- The password in the configuration file (auth/auth_transfer.h): the stored record as it is ----
+// The password in use: its stored record, or is_default. false while it was lost (nothing to export).
+bool web_auth_password_export(auth_password_t &out);
+// The password of a file is the one in use (the same record, or both the default): an import changes nothing. The same
+// password set again has another salt, so it is another record (auth_password_same()).
+bool web_auth_password_same(const auth_password_t &in);
+// A record of a file that differs from the one in use and is the hash of the default password becomes {"default":
+// true}: the device then uses the default password as such (its warning, the refusal of scripted uploads). Computes
+// PBKDF2 once (iterations of the record, at most AUTH_PASSWORD_ITERATIONS_MAX). false: PBKDF2 failed (e.g. for lack of
+// memory), so whether it is the default password is not known: the import refuses the file.
+bool web_auth_password_default_hash(auth_password_t &in);
+// Stores the record of a file (or erases the stored one: the default password) and closes all other sessions when it
+// changed. ESP_ERR_INVALID_STATE while the password is lost, ESP_ERR_INVALID_ARG iterations out of range, an NVS error
+// (the password in use is unchanged then).
+esp_err_t web_auth_import_password(const auth_password_t &in, const char *keep_session_token);
 
 // ---- Sessions ----
 // Creates a session; token and csrf receive hex strings (WEB_*_HEX_LEN + 1 bytes). user: the user name of the login

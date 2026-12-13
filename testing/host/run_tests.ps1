@@ -77,6 +77,9 @@ $targets = [ordered]@{
     totp_test      = @("$here\totp_test.cpp", "$main\auth\totp.cpp", "$main\third_party\qrcodegen\qrcodegen.c")
     auth_config_test = @("$here\auth_config_test.cpp", "$main\auth\auth_config.cpp", "$main\auth\radius_proto.cpp",
         "$main\net\ip_text.cpp", "$main\core\json_tree.cpp", "$cjson\cJSON.c")
+    # The local password and the TOTP tokens in the configuration file: their JSON form and the lock-out rules of an import
+    auth_transfer_test = @("$here\auth_transfer_test.cpp", "$main\auth\auth_transfer.cpp", "$main\auth\totp.cpp",
+        "$main\auth\radius_proto.cpp", "$cjson\cJSON.c")
     # The stored form of the own web certificate and the NVS room check
     web_tls_pair_test = @("$here\web_tls_pair_test.cpp", "$main\web\web_tls_pair.cpp")
     # When the stored self-signed identity is made anew: only on a positive verdict (key, certificate, pair check)
@@ -106,7 +109,7 @@ $targets = [ordered]@{
 # Test programs without a fuzz target
 $no_fuzz = @('ptp_selection_test', 'mqtt_queue_test', 'ntp_auth_test', 'ptp_auth_test', 'nvs_hash_test', 'record_mark_test', 'nvs_state_test', 'nvs_purge_test', 'json_reply_test', 'tx_delay_rule_test', 'json_tree_test')
 # Test programs with TF-PSA-Crypto
-$with_psa = @('radius_test', 'totp_test', 'auth_config_test')
+$with_psa = @('radius_test', 'totp_test', 'auth_config_test', 'auth_transfer_test')
 
 function Build-Target([string]$name, [string[]]$sources, [string]$folder, [string[]]$flags, [string[]]$extra) {
     New-Item -ItemType Directory -Force $folder | Out-Null

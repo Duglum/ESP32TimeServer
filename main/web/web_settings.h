@@ -298,8 +298,10 @@ void web_settings_end_oneshot();
 void web_settings_get_running(web_settings_t &out);
 void web_settings_set_running(const web_settings_t &in);
 
-// Settings saved in NVS. Returns false if nothing is saved (or the saved data is unusable).
-bool web_settings_get_saved(web_settings_t &out, bool *no_memory = nullptr);
+// Settings saved in NVS. Returns false if nothing is saved (or the saved data is unusable). *unreadable (nullptr
+// allowed): false returned for a set that is there but cannot be read now (an NVS error; not a refused record), not for
+// "nothing saved"; *no_memory: for lack of memory.
+bool web_settings_get_saved(web_settings_t &out, bool *no_memory = nullptr, bool *unreadable = nullptr);
 // The saved set was lost (NVS: its presence mark without the set, see sys/record_mark.h), found at the start: the
 // defaults are in use with PTP, MQTT and OTE off and NTP answered as unsynchronised, web_settings_save() refuses
 // (ESP_ERR_INVALID_STATE), and the web page accepts no login. Until NVS is erased over USB.

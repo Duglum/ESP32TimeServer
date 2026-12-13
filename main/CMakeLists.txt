@@ -3,6 +3,7 @@
 set(MAIN_SOURCES
         "main.cpp"
         "auth/auth_config.cpp"
+        "auth/auth_transfer.cpp"
         "auth/radius_client.cpp"
         "auth/radius_proto.cpp"
         "auth/radius_task.cpp"

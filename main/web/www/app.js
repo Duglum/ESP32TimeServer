@@ -1990,13 +1990,84 @@
     show(t('Configuration exported. The file contains secrets: keep it safe.'), 'ok');
   });
 
+  // The question before an import: what it replaces, and the secrets a login needs that the file lacks (it may have
+  // been edited by hand). "The device refuses this import" only where it does: the device checks the same with the
+  // file and its own state (the settings in use, its tokens, this session) and refuses an import that would lock out.
+  function configImportQuestion(body, name) {
+    const lines = [t('Import {file}? It replaces the settings in use and, where the file has them, the allow-list, the TLS certificate, the password of this page and the TOTP tokens. This cannot be undone.', { file: name })];
+    const s = body.settings && typeof body.settings === 'object' ? body.settings : {};
+    const login = s.web_login && typeof s.web_login === 'object' ? s.web_login : {};
+    const localLogin = login.local !== false; // a missing field: its default (on)
+    const totpLocal = login.totp_local === true; // default off
+    const totpRadius = login.totp_radius === true;
+    const running = state && state.settings && state.settings.web_login ? state.settings.web_login : {};
+    // The saved settings count as well: a restart (also after Apply without Save) loads them (null: nothing saved)
+    const saved = state && state.saved && state.saved.web_login ? state.saved.web_login : {};
+    const localRequired = running.totp_local === true || saved.totp_local === true;
+    const radiusRequired = running.totp_radius === true || saved.totp_radius === true;
+    const deviceUsers = state && state.totp && Array.isArray(state.totp.tokens) ? state.totp.tokens.map((x) => x.user) : [];
+    const session = state && state.session ? state.session : {};
+    const password = body.web_password;
+    if (password === undefined) {
+      if (localLogin) lines.push(t('Warning: the file contains no password. The password of this page stays as it is.'));
+    } else if (password && password.default === true) {
+      lines.push(state && state.default_password === false
+        ? t('The password of this page goes back to the default password "password" (the current password is needed).')
+        : t('The password of this page goes back to the default password "password".'));
+    } else {
+      lines.push(t('The password of this page is replaced by the one of the file (if it differs, the current password is needed).'));
+    }
+    const tokens = Array.isArray(body.totp_tokens) ? body.totp_tokens : null;
+    if (body.totp_tokens === undefined) {
+      if (totpLocal || totpRadius) lines.push(t('Warning: the file contains no TOTP tokens, but requires TOTP codes. The tokens of the device stay as they are.'));
+      if (totpLocal && !deviceUsers.includes('admin')) {
+        lines.push(t('Warning: the file requires a TOTP code for admin, but neither the file nor the device has a TOTP token for admin. The device refuses this import.'));
+      }
+    } else if (tokens) {
+      const users = tokens.map((x) => (x && typeof x.user === 'string' ? x.user : '?'));
+      lines.push(tokens.length === 0 ? t('All TOTP tokens of the device are deleted.')
+        : t('The TOTP tokens of the device are replaced by the file\'s {n} token(s): {users}.', { n: tokens.length, users: users.join(', ') }));
+      const dropped = deviceUsers.filter((u) => !users.includes(u));
+      if (dropped.length > 0) {
+        lines.push(t('Deleted: the TOTP tokens of {users} (not while changed network settings wait for their confirmation: then they are kept).', { users: dropped.join(', ') }));
+      }
+      const admin = tokens.find((x) => x && x.user === 'admin');
+      if (totpLocal && !(admin && typeof admin.secret === 'string' && admin.secret !== '')) {
+        lines.push(t('Warning: the file requires a TOTP code for admin, but contains no TOTP secret for admin. The device refuses this import.'));
+      } else if (localRequired && !admin) {
+        lines.push(t('Warning: a TOTP code is required for admin now, but the file has no TOTP token for admin. The device refuses this import.'));
+      }
+      const own = session.user || 'admin';
+      // Required in the file's settings, the ones in use or the saved ones (as the device checks)
+      const ownRequired = session.radius ? radiusRequired || totpRadius : localRequired || totpLocal;
+      // Not for the local admin session (the admin rules above); a RADIUS user named admin gets it
+      if (!(own === 'admin' && !session.radius) && ownRequired && deviceUsers.includes(own) && !users.includes(own)) {
+        lines.push(t('Warning: the file has no TOTP token for your user {user}, whose login requires a TOTP code. The device refuses this import.', { user: own }));
+      }
+      if (tokens.some((x) => !x || typeof x.secret !== 'string' || x.secret === '')) {
+        lines.push(t('Warning: a TOTP token of the file has no secret. The device refuses this import.'));
+      }
+    }
+    return lines.join('\n\n');
+  }
+
+  // After a failed import: what of the file is in use already (the password and the TOTP tokens are stored before
+  // the settings)
+  function configPartialText(data) {
+    if (!data) return '';
+    if (data.password_changed && data.totp_tokens_changed) return ' ' + t('The password and the TOTP tokens of the file are already in use.');
+    if (data.password_changed) return ' ' + t('The password of the file is already in use.');
+    if (data.totp_tokens_changed) return ' ' + t('The TOTP tokens of the file are already in use.');
+    return '';
+  }
+
   $('config-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const file = $('config-file').files[0];
     if (!file) return;
-    // The device takes at most 25600 bytes (CONFIG_BODY_MAX); a larger file is not even read
-    if (file.size > 25600) {
-      show(t('The file is too large for a configuration file (at most 25 kB).'), 'error');
+    // The device takes at most 34816 bytes (CONFIG_BODY_MAX); a larger file is not even read
+    if (file.size > 34816) {
+      show(t('The file is too large for a configuration file (at most 34 kB).'), 'error');
       return;
     }
     let body;
@@ -2010,17 +2081,27 @@
       show(ts('This is no configuration file of ESP32 Time Server'), 'error');
       return;
     }
-    if (!window.confirm(t('Replace all settings and the allow-list with those of {file}?', { file: file.name }))) return;
+    if (!window.confirm(configImportQuestion(body, file.name))) return;
+    const current = $('config-current').value;
+    if (current !== '') body.current_password = current;
     setBusy(true);
     const r = await api('/api/config', body);
     setBusy(false);
+    $('config-current').value = '';
+    syncPasswordEyes();
     if (await reloadIfCertificateChanged(r)) return;
     if (r.status !== 200) {
-      show(ts(r.data.error) || t('Request failed ({status})', { status: r.status }), 'error');
+      const partial = configPartialText(r.data);
+      const error = ts(r.data.error) || t('Request failed ({status})', { status: r.status });
+      show(error + (partial && !/[.!?]$/.test(error) ? '.' : '') + partial, 'error');
+      if (partial) await loadState(true);
       return;
     }
     $('config-file').value = '';
-    const message = ts(r.data.message);
+    let message = ts(r.data.message);
+    if (r.data.password_changed) message += ' ' + t('The password of this page was changed: other sessions were closed.');
+    if (r.data.totp_tokens_changed) message += ' ' + t('The TOTP tokens of the device were replaced by those of the file.');
+    if (r.data.warning) message += ' ' + ts(r.data.warning);
     if (r.data.restart) {
       stopAfterRestart(t('{message} Reload this page in about a minute.', { message: message }));
       return;
