@@ -516,7 +516,8 @@ namespace
     // The public key computed from the private value of prv, as a public-key context: the key pair is copied into PSA,
     // whose export of the public key of an EC key pair computes Q = d*G (it keeps no public point: psa_crypto_ecp.c of
     // ESP-IDF 6.1.1; from ESP32-WebTherm 2709894). Not the public part that mbedtls_pk_parse_key() took from the key's
-    // DER, and not prv itself: mbedtls_pk_verify() with an RSA private-key context answers MBEDTLS_ERR_PK_INVALID_ALG.
+    // DER, and not prv itself: mbedtls_pk_verify() with an RSA private-key context answered MBEDTLS_ERR_PK_INVALID_ALG
+    // for a key in PKCS#8 form (measured on the board on 2026-12-14; the same key in PKCS#1 form verified).
     // 0, or an error of mbedTLS or PSA.
     int derived_public(mbedtls_pk_context &prv, mbedtls_pk_context &derived)
     {

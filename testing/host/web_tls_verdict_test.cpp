@@ -97,9 +97,11 @@ namespace
     // The cases the independent check of ESP32-WebTherm measured (2026-12-14), with the codes TimeServer gets
     void test_pair_webtherm_cases()
     {
-        constexpr int PK_INVALID_ALG = -0x3A80; // MBEDTLS_ERR_PK_INVALID_ALG: mbedtls_pk_verify() with an RSA private-key context
-        // S1, before: an RSA key of another RSA certificate, the second verification with the private-key context:
-        // no verdict (an own certificate refused 503 instead of 400)
+        // MBEDTLS_ERR_PK_INVALID_ALG: mbedtls_pk_verify() with an RSA private-key context, for a key in PKCS#8 form
+        // (measured on the board on 2026-12-14; the same key in PKCS#1 form verified its own signature)
+        constexpr int PK_INVALID_ALG = -0x3A80;
+        // S1, before: an RSA key in PKCS#8 form of another RSA certificate, the second verification with the
+        // private-key context: no verdict (an own certificate refused 503 instead of 400)
         CHECK(web_tls_pair_verdict(true, true, 0, PK_INVALID_ALG, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
         // S1, now: verified with the public key computed from the private value, which accepts its own signature
         CHECK(web_tls_pair_verdict(true, true, 0, 0, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::other_key);

@@ -35,8 +35,9 @@ web_tls_parse_t web_tls_parse_verdict(int ret, bool failed_allocation);
 // refuses it, with the public key computed from the private value (web_tls.cpp derived_public()). Not the public part
 // that mbedtls_pk_parse_key() took from the key's DER: it is not compared with the private value (tf-psa-crypto
 // pkparse.c), so a key with a changed private value is refused by it as well. Not the private-key context either:
-// mbedtls_pk_verify() with an RSA private-key context answers MBEDTLS_ERR_PK_INVALID_ALG (both found by the
-// independent check of ESP32-WebTherm, measured there).
+// mbedtls_pk_verify() with an RSA private-key context answered MBEDTLS_ERR_PK_INVALID_ALG for a key in PKCS#8 form
+// (both found by the independent check of ESP32-WebTherm, measured there; here on 2026-12-14: the same key in PKCS#1
+// form verified).
 enum class web_tls_pair_t : uint8_t
 {
     belongs,     // the certificate's key verifies the signature
