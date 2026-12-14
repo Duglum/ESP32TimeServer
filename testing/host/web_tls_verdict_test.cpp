@@ -64,30 +64,77 @@ namespace
     void test_pair()
     {
         // The certificate's key verifies the signature: belongs (also with failures meanwhile, own not verified)
-        CHECK(web_tls_pair_verdict(true, 0, GENERIC_ERROR, 0, false) == web_tls_pair_t::belongs);
-        CHECK(web_tls_pair_verdict(true, 0, GENERIC_ERROR, 0, true) == web_tls_pair_t::belongs);
+        CHECK(web_tls_pair_verdict(true, true, 0, GENERIC_ERROR, 0, false) == web_tls_pair_t::belongs);
+        CHECK(web_tls_pair_verdict(true, true, 0, GENERIC_ERROR, 0, true) == web_tls_pair_t::belongs);
         // The positive verdict: signature good for the own key, invalid for the certificate's, nothing failed
-        CHECK(web_tls_pair_verdict(true, 0, 0, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::other_key);
+        CHECK(web_tls_pair_verdict(true, true, 0, 0, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::other_key);
         // The same with a failed allocation meanwhile: no verdict
-        CHECK(web_tls_pair_verdict(true, 0, 0, WEB_TLS_SIGNATURE_INVALID, true) == web_tls_pair_t::not_checked);
+        CHECK(web_tls_pair_verdict(true, true, 0, 0, WEB_TLS_SIGNATURE_INVALID, true) == web_tls_pair_t::not_checked);
         // The own key does not verify its own signature either: the signature is not good, no verdict
-        CHECK(web_tls_pair_verdict(true, 0, WEB_TLS_SIGNATURE_INVALID, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
-        CHECK(web_tls_pair_verdict(true, 0, GENERIC_ERROR, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
-        CHECK(web_tls_pair_verdict(true, 0, WEB_TLS_NO_MEMORY, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
+        CHECK(web_tls_pair_verdict(true, true, 0, WEB_TLS_SIGNATURE_INVALID, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
+        CHECK(web_tls_pair_verdict(true, true, 0, GENERIC_ERROR, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
+        CHECK(web_tls_pair_verdict(true, true, 0, WEB_TLS_NO_MEMORY, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
         // D1 of the check of 5a63ad3: the signature fails with PSA_ERROR_GENERIC_ERROR (a mutex of mbedTLS could not be
         // created, outside mbedTLS's allocator), with and without the count
-        CHECK(web_tls_pair_verdict(true, GENERIC_ERROR, GENERIC_ERROR, GENERIC_ERROR, false) == web_tls_pair_t::not_checked);
-        CHECK(web_tls_pair_verdict(true, GENERIC_ERROR, GENERIC_ERROR, GENERIC_ERROR, true) == web_tls_pair_t::not_checked);
+        CHECK(web_tls_pair_verdict(true, true, GENERIC_ERROR, GENERIC_ERROR, GENERIC_ERROR, false) == web_tls_pair_t::not_checked);
+        CHECK(web_tls_pair_verdict(true, true, GENERIC_ERROR, GENERIC_ERROR, GENERIC_ERROR, true) == web_tls_pair_t::not_checked);
         // Any other failure of the signature or of the certificate's verification: no verdict
         for (int code : {WEB_TLS_NO_MEMORY, BAD_STATE, INVALID_ARGUMENT, -1, WEB_TLS_SIGNATURE_INVALID})
         {
-            CHECK(web_tls_pair_verdict(true, code, 0, 0, false) == web_tls_pair_t::not_checked);
+            CHECK(web_tls_pair_verdict(true, true, code, 0, 0, false) == web_tls_pair_t::not_checked);
             if (code != WEB_TLS_SIGNATURE_INVALID)
-                CHECK(web_tls_pair_verdict(true, 0, 0, code, false) == web_tls_pair_t::not_checked);
+                CHECK(web_tls_pair_verdict(true, true, 0, 0, code, false) == web_tls_pair_t::not_checked);
         }
         // No signature buffer: no verdict
-        CHECK(web_tls_pair_verdict(false, 0, 0, 0, false) == web_tls_pair_t::not_checked);
-        CHECK(web_tls_pair_verdict(false, 0, 0, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
+        CHECK(web_tls_pair_verdict(true, false, 0, 0, 0, false) == web_tls_pair_t::not_checked);
+        CHECK(web_tls_pair_verdict(true, false, 0, 0, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
+        // Keys of another type or size: another key, told by the parsed keys before anything is allocated
+        for (bool failed : {false, true})
+            for (bool buffer : {false, true})
+                CHECK(web_tls_pair_verdict(false, buffer, GENERIC_ERROR, GENERIC_ERROR, GENERIC_ERROR, failed) == web_tls_pair_t::other_key);
+    }
+
+    // The cases the independent check of ESP32-WebTherm measured (2026-12-14), with the codes TimeServer gets
+    void test_pair_webtherm_cases()
+    {
+        constexpr int PK_INVALID_ALG = -0x3A80; // MBEDTLS_ERR_PK_INVALID_ALG: mbedtls_pk_verify() with an RSA private-key context
+        // S1, before: an RSA key of another RSA certificate, the second verification with the private-key context:
+        // no verdict (an own certificate refused 503 instead of 400)
+        CHECK(web_tls_pair_verdict(true, true, 0, PK_INVALID_ALG, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
+        // S1, now: verified with the public key computed from the private value, which accepts its own signature
+        CHECK(web_tls_pair_verdict(true, true, 0, 0, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::other_key);
+        // S2, the pair check alone: a key with a changed private value, second verification with the public point of
+        // its DER, refused as well: no verdict, the certificate was used unchecked and every handshake failed. The fit
+        // check of the key (test_fit) finds it before the pair is checked.
+        CHECK(web_tls_pair_verdict(true, true, 0, WEB_TLS_SIGNATURE_INVALID, WEB_TLS_SIGNATURE_INVALID, false) == web_tls_pair_t::not_checked);
+        CHECK(web_tls_fit_verdict(true, false, WEB_TLS_SIGNATURE_INVALID, 0, false) == web_tls_fit_t::damaged);
+    }
+
+    void test_fit()
+    {
+        constexpr int NOT_CALLED = -1;
+        const int answers[] = {0, WEB_TLS_SIGNATURE_INVALID, GENERIC_ERROR, WEB_TLS_NO_MEMORY, NOT_CALLED};
+        // The one positive finding: different public keys, the stored one refuses the signature, the computed one
+        // accepts it, nothing failed
+        CHECK(web_tls_fit_verdict(true, false, WEB_TLS_SIGNATURE_INVALID, 0, false) == web_tls_fit_t::damaged);
+        CHECK(web_tls_fit_verdict(true, false, WEB_TLS_SIGNATURE_INVALID, 0, true) == web_tls_fit_t::unchecked);
+        for (int stored : answers)
+            for (int computed : answers)
+            {
+                // The same public keys fit, whatever was verified; with a failed allocation: unchecked
+                CHECK(web_tls_fit_verdict(true, true, stored, computed, false) == web_tls_fit_t::fits);
+                CHECK(web_tls_fit_verdict(true, true, stored, computed, true) == web_tls_fit_t::unchecked);
+                for (bool same : {false, true})
+                    for (bool failed : {false, true})
+                        CHECK(web_tls_fit_verdict(false, same, stored, computed, failed) == web_tls_fit_t::unchecked);
+                // Different public keys alone are no finding (P2 of the check of ESP32-WebTherm 2709894: one wrong
+                // computation of the public key, the stored key accepts the signature)
+                if (!(stored == WEB_TLS_SIGNATURE_INVALID && computed == 0))
+                {
+                    CHECK(web_tls_fit_verdict(true, false, stored, computed, false) == web_tls_fit_t::unchecked);
+                    CHECK(web_tls_fit_verdict(true, false, stored, computed, true) == web_tls_fit_t::unchecked);
+                }
+            }
     }
 } // namespace
 
@@ -96,6 +143,8 @@ void run_tests()
     test_constants();
     test_parse();
     test_pair();
+    test_pair_webtherm_cases();
+    test_fit();
     test_name();
 }
 
@@ -108,11 +157,18 @@ void fuzz_one(const uint8_t *data, size_t size)
     memcpy(v, data, sizeof(v));
     const bool buffer = (data[12] & 1) != 0;
     const bool failed = (data[12] & 2) != 0;
-    const web_tls_pair_t pair = web_tls_pair_verdict(buffer, v[0], v[1], v[2], failed);
+    const bool same_kind = (data[12] & 4) != 0;
+    const web_tls_pair_t pair = web_tls_pair_verdict(same_kind, buffer, v[0], v[1], v[2], failed);
     if (pair == web_tls_pair_t::other_key)
-        CHECK(buffer && v[0] == 0 && v[1] == 0 && v[2] == WEB_TLS_SIGNATURE_INVALID && !failed);
+        CHECK(!same_kind || (buffer && v[0] == 0 && v[1] == 0 && v[2] == WEB_TLS_SIGNATURE_INVALID && !failed));
     if (pair == web_tls_pair_t::belongs)
-        CHECK(buffer && v[0] == 0 && v[2] == 0);
+        CHECK(same_kind && buffer && v[0] == 0 && v[2] == 0);
+    // The fit: damaged only on the one positive finding
+    const web_tls_fit_t fit = web_tls_fit_verdict(buffer, (data[12] & 8) != 0, v[1], v[2], failed);
+    if (fit == web_tls_fit_t::damaged)
+        CHECK(buffer && (data[12] & 8) == 0 && v[1] == WEB_TLS_SIGNATURE_INVALID && v[2] == 0 && !failed);
+    if (fit == web_tls_fit_t::fits)
+        CHECK(buffer && (data[12] & 8) != 0 && !failed);
     const web_tls_parse_t parse = web_tls_parse_verdict(v[0], failed);
     if (parse == web_tls_parse_t::invalid)
         CHECK(v[0] != 0 && !failed && v[0] != WEB_TLS_NO_MEMORY);

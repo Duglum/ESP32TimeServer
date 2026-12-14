@@ -55,11 +55,15 @@ struct web_tls_info_t
 bool web_tls_load_or_create(const char *fqdn, web_tls_identity_t &identity);
 
 // Checks a certificate chain and a private key (PEM). key_pem nullptr or "": the stored own key. err: for the page.
-bool web_tls_check_own(const char *cert_pem, const char *key_pem, web_tls_info_t &info, char *err, size_t err_size);
+// device_side (when given): set when the refusal has its cause on the device (a lack of memory, a check of the key
+// that could not be made, a fingerprint that could not be computed; answered 503), not in the texts (400).
+bool web_tls_check_own(const char *cert_pem, const char *key_pem, web_tls_info_t &info, char *err, size_t err_size, bool *device_side = nullptr);
 
 // own: stores the chain and key (checked again; cert_pem or key_pem nullptr or "" keeps the stored one) and uses them.
-// !own: uses the self-signed identity, the own data stays stored. Fills identity with the one in use now.
-bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_identity_t &identity, char *err, size_t err_size);
+// !own: uses the self-signed identity, the own data stays stored. Fills identity with the one in use now. device_side:
+// as for web_tls_check_own(), also for NVS that cannot be opened for lack of memory and for the copies of chain and key
+// or the buffer of the pair without memory (nothing written then).
+bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_identity_t &identity, char *err, size_t err_size, bool *device_side = nullptr);
 // The NVS entries (32 bytes) web_tls_set() with the same arguments writes at most and frees at least (the import of a
 // configuration file checks the room of all its writes before the first one: auth_import_nvs_needed())
 void web_tls_set_nvs(bool own, const char *cert_pem, const char *key_pem, size_t &new_entries, size_t &old_entries);

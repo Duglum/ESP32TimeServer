@@ -432,17 +432,24 @@ namespace
         return false;
     }
 
+    unsigned failed_allocations(); // below
+
     // Stores chain and key (web_tls_own_store). room: false when the room check refused it (nothing written, err
-    // filled). stored: the new pair is the one NVS holds now (also when a later step failed).
-    esp_err_t store_pair(nvs_handle_t handle, const char *cert, const char *key, bool &stored, bool &room, char *err, size_t err_size)
+    // filled). stored: the new pair is the one NVS holds now (also when a later step failed). no_memory: refused for lack
+    // of memory before anything is written (the stored items could not be read while an allocation failed, or no buffer
+    // for the new pair; ESP_ERR_NO_MEM).
+    esp_err_t store_pair(nvs_handle_t handle, const char *cert, const char *key, bool &stored, bool &room, bool &no_memory, char *err, size_t err_size)
     {
         stored = false;
         room = true;
+        no_memory = false;
         own_nvs_t o;
+        const unsigned failures = failed_allocations();
         if (!read_own(handle, o))
         {
             free_own(o);
-            return ESP_FAIL;
+            no_memory = failed_allocations() != failures;
+            return no_memory ? ESP_ERR_NO_MEM : ESP_FAIL;
         }
         o.items.new_in = static_cast<uint8_t>((o.ocrt != nullptr && strcmp(o.ocrt, cert) == 0 ? 1 : 0) | (o.okey != nullptr && strcmp(o.okey, key) == 0 ? 2 : 0));
         const web_tls_own_plan_t plan = web_tls_own_store(o.items);
@@ -454,6 +461,7 @@ namespace
             return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
         }
         uint8_t *data = static_cast<uint8_t *>(alloc_prefer_psram(size));
+        no_memory = data == nullptr;
         esp_err_t result = data == nullptr ? ESP_ERR_NO_MEM : web_tls_pair_pack(cert, key, data, size) == size ? ESP_OK : ESP_ERR_INVALID_ARG;
         if (result == ESP_OK)
         {
@@ -505,19 +513,46 @@ namespace
         return mbedtls_mem_failures() + alloc_failures();
     }
 
-    // Whether the private key belongs to the public key of the certificate (web_tls_verdict.h): a signature over a
-    // random hash made with it is verified with the certificate's key, and when that refuses it, with the private
-    // key's own public key. mbedtls_pk_check_pair() alone is not used: it compares the exported public keys byte for
+    // The public key computed from the private value of prv, as a public-key context: the key pair is copied into PSA,
+    // whose export of the public key of an EC key pair computes Q = d*G (it keeps no public point: psa_crypto_ecp.c of
+    // ESP-IDF 6.1.1; from ESP32-WebTherm 2709894). Not the public part that mbedtls_pk_parse_key() took from the key's
+    // DER, and not prv itself: mbedtls_pk_verify() with an RSA private-key context answers MBEDTLS_ERR_PK_INVALID_ALG.
+    // 0, or an error of mbedTLS or PSA.
+    int derived_public(mbedtls_pk_context &prv, mbedtls_pk_context &derived)
+    {
+        psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+        mbedtls_svc_key_id_t id = MBEDTLS_SVC_KEY_ID_INIT;
+        int ret = mbedtls_pk_get_psa_attributes(&prv, PSA_KEY_USAGE_SIGN_HASH, &attributes);
+        if (ret == 0)
+            ret = mbedtls_pk_import_into_psa(&prv, &attributes, &id);
+        if (ret == 0)
+            ret = mbedtls_pk_copy_public_from_psa(id, &derived);
+        psa_destroy_key(id); // nothing for MBEDTLS_SVC_KEY_ID_INIT
+        psa_reset_key_attributes(&attributes);
+        return ret;
+    }
+
+    // Whether the private key belongs to the public key of the certificate (web_tls_pair_verdict(), web_tls_verdict.h):
+    // keys of another type or size are another key; else a signature over a random hash made with it is verified with
+    // the certificate's key, and when that refuses it, with the public key computed from the private value
+    // (derived_public()). mbedtls_pk_check_pair() alone is not used: it compares the exported public keys byte for
     // byte and refused matching RSA 2048 pairs on the device (board test 1.13); its result is logged.
     web_tls_pair_t pair_verdict(mbedtls_pk_context &pub, mbedtls_pk_context &prv)
     {
+        const bool same_kind = PSA_KEY_TYPE_PUBLIC_KEY_OF_KEY_PAIR(mbedtls_pk_get_key_type(&pub)) == PSA_KEY_TYPE_PUBLIC_KEY_OF_KEY_PAIR(mbedtls_pk_get_key_type(&prv)) &&
+                               mbedtls_pk_get_bitlen(&pub) == mbedtls_pk_get_bitlen(&prv);
+        if (!same_kind)
+        {
+            ESP_LOGI(TAG, "The private key is of another type or size than the certificate's key");
+            return web_tls_pair_verdict(false, false, 0, 0, 0, false);
+        }
         uint8_t hash[32];
         esp_fill_random(hash, sizeof(hash));
         uint8_t *signature = static_cast<uint8_t *>(alloc_prefer_psram(MBEDTLS_PK_SIGNATURE_MAX_SIZE));
         if (signature == nullptr)
         {
             ESP_LOGI(TAG, "Signature check of the key not made (out of memory)");
-            return web_tls_pair_verdict(false, 0, 0, 0, true);
+            return web_tls_pair_verdict(true, false, 0, 0, 0, true);
         }
         size_t length = 0;
         const unsigned failures = failed_allocations();
@@ -527,24 +562,78 @@ namespace
         if (sign == 0)
             cert = mbedtls_pk_verify(&pub, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, length);
         if (sign == 0 && cert != 0)
-            own = mbedtls_pk_verify(&prv, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, length);
+        {
+            mbedtls_pk_context computed;
+            mbedtls_pk_init(&computed);
+            own = derived_public(prv, computed);
+            if (own == 0)
+                own = mbedtls_pk_verify(&computed, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, length);
+            mbedtls_pk_free(&computed);
+        }
         free(signature);
-        const web_tls_pair_t verdict = web_tls_pair_verdict(true, sign, own, cert, failed_allocations() != failures);
+        const web_tls_pair_t verdict = web_tls_pair_verdict(true, true, sign, own, cert, failed_allocations() != failures);
         const int ret = sign != 0 ? sign : cert;
         const int pair = mbedtls_pk_check_pair(&pub, &prv);
         if (ret == 0 && pair != 0)
             ESP_LOGI(TAG, "mbedtls_pk_check_pair refused the pair (-0x%04x), the signature check accepts it", static_cast<unsigned>(-pair));
         else if (ret != 0 && sign == 0)
-            ESP_LOGI(TAG, "Signature check of the key failed (-0x%04x; with the key's own public key: -0x%04x)", static_cast<unsigned>(ret < 0 ? -ret : ret),
+            ESP_LOGI(TAG, "Signature check of the key failed (-0x%04x; with the key's computed public key: -0x%04x)", static_cast<unsigned>(ret < 0 ? -ret : ret),
                      static_cast<unsigned>(own < 0 ? -own : own));
         else if (ret != 0)
             ESP_LOGI(TAG, "Signature check of the key failed (signature: -0x%04x)", static_cast<unsigned>(ret < 0 ? -ret : ret));
         return verdict;
     }
 
-    bool key_belongs(mbedtls_pk_context &pub, mbedtls_pk_context &prv)
+    // Whether the stored key pk fits the public part stored with it (web_tls_fit_verdict(), web_tls_verdict.h; from
+    // ESP32-WebTherm b796f72): the public key written out from pk (the point taken from the DER) against the one computed
+    // from its private value (derived_public()); when they differ, a signature of a random hash made with pk, verified
+    // with each of them (the stored one as a public-key context parsed from what was written out). A key that fits costs
+    // no signature.
+    web_tls_fit_t key_fit(mbedtls_pk_context &pk)
     {
-        return pair_verdict(pub, prv) == web_tls_pair_t::belongs;
+        constexpr size_t PUB_MAX = 1100; // the public key of RSA 8192 in DER, and more
+        const unsigned failures = failed_allocations();
+        uint8_t *buf = static_cast<uint8_t *>(alloc_prefer_psram(2 * PUB_MAX));
+        mbedtls_pk_context derived;
+        mbedtls_pk_init(&derived);
+        int stored = 0;
+        int computed = 0;
+        if (buf != nullptr && derived_public(pk, derived) == 0)
+        {
+            stored = mbedtls_pk_write_pubkey_der(&pk, buf, PUB_MAX);
+            computed = mbedtls_pk_write_pubkey_der(&derived, buf + PUB_MAX, PUB_MAX);
+        }
+        const bool written = stored > 0 && computed > 0;
+        const bool same = written && stored == computed && memcmp(buf + PUB_MAX - stored, buf + 2 * PUB_MAX - computed, static_cast<size_t>(stored)) == 0;
+        int stored_ret = -1;   // not verified
+        int computed_ret = -1; // not verified
+        if (written && !same)
+        {
+            uint8_t hash[32];
+            esp_fill_random(hash, sizeof(hash));
+            uint8_t *signature = static_cast<uint8_t *>(alloc_prefer_psram(MBEDTLS_PK_SIGNATURE_MAX_SIZE));
+            size_t length = 0;
+            int sign_ret = -1;
+            if (signature != nullptr)
+                sign_ret = mbedtls_pk_sign(&pk, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, MBEDTLS_PK_SIGNATURE_MAX_SIZE, &length);
+            if (sign_ret == 0)
+            {
+                mbedtls_pk_context stored_pub;
+                mbedtls_pk_init(&stored_pub);
+                stored_ret = mbedtls_pk_parse_public_key(&stored_pub, buf + PUB_MAX - stored, static_cast<size_t>(stored));
+                if (stored_ret == 0)
+                    stored_ret = mbedtls_pk_verify(&stored_pub, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, length);
+                computed_ret = mbedtls_pk_verify(&derived, MBEDTLS_MD_SHA256, hash, sizeof(hash), signature, length);
+                mbedtls_pk_free(&stored_pub);
+            }
+            free(signature);
+            const auto code = [](int ret) { return static_cast<unsigned>(ret < 0 ? -ret : ret); };
+            ESP_LOGI(TAG, "Fit check of the stored key: the computed public key differs from the stored one (signature -0x%04x; verified with the stored public key -0x%04x, with the computed one -0x%04x)",
+                     code(sign_ret), code(stored_ret), code(computed_ret));
+        }
+        mbedtls_pk_free(&derived);
+        free(buf);
+        return web_tls_fit_verdict(written, same, stored_ret, computed_ret, failed_allocations() != failures);
     }
 
     // The TLS 1.3 Certificate message the web server sends with this chain, as ssl_tls13_write_certificate_body() of
@@ -561,9 +650,15 @@ namespace
         return size;
     }
 
-    // Checks a chain and key and fills info; the parsed chain and key are freed again
-    bool check(const char *cert_pem, const char *key_pem, web_tls_info_t &info, char *err, size_t err_size)
+    // Checks a chain and key and fills info; the parsed chain and key are freed again. device_side (when given) is set
+    // when the refusal has its cause on the device, not in the texts (from ESP32-WebTherm 273da83): a parse that failed
+    // while a heap allocation failed (web_tls_parse_verdict(), err "Out of memory"), a check of the key that could not be
+    // made (web_tls_pair_verdict() "not_checked"; err "Out of memory" when an allocation failed meanwhile), or a
+    // fingerprint that could not be computed.
+    bool check(const char *cert_pem, const char *key_pem, web_tls_info_t &info, char *err, size_t err_size, bool *device_side = nullptr)
     {
+        if (device_side != nullptr)
+            *device_side = false;
         info = web_tls_info_t{};
         if (cert_pem == nullptr || cert_pem[0] == '\0')
         {
@@ -598,9 +693,19 @@ namespace
         mbedtls_pk_context key;
         mbedtls_pk_init(&key);
         bool ok = false;
+        // Every failed heap allocation from here on (all tasks, sys/alloc_failures.h): a refusal then may lack memory
+        const unsigned failures = failed_allocations();
+        const auto lacked = [&] { return failed_allocations() != failures; };
+        const auto out_of_memory = [&] {
+            snprintf(err, err_size, "Out of memory");
+            if (device_side != nullptr)
+                *device_side = true;
+        };
         int ret = mbedtls_x509_crt_parse(&chain, reinterpret_cast<const unsigned char *>(cert_pem), strlen(cert_pem) + 1);
         size_t message_size = 0;
-        if (ret != 0)
+        if (ret != 0 && web_tls_parse_verdict(ret, lacked()) == web_tls_parse_t::not_read)
+            out_of_memory();
+        else if (ret != 0)
             snprintf(err, err_size, "Certificate: not a valid X.509 certificate chain (mbedTLS -0x%04x)", static_cast<unsigned>(ret < 0 ? -ret : ret));
         else if ((message_size = certificate_message_size(chain)) > MBEDTLS_SSL_OUT_CONTENT_LEN)
             snprintf(err, err_size, "Certificate: the chain needs %u bytes in the TLS handshake, at most %u fit; leave out the root certificate",
@@ -609,6 +714,8 @@ namespace
         {
             if (ret == MBEDTLS_ERR_PK_PASSWORD_REQUIRED)
                 snprintf(err, err_size, "Private key: encrypted; export it without a password");
+            else if (web_tls_parse_verdict(ret, lacked()) == web_tls_parse_t::not_read)
+                out_of_memory();
             else
                 snprintf(err, err_size, "Private key: could not be read (mbedTLS -0x%04x)", static_cast<unsigned>(-ret));
         }
@@ -622,10 +729,32 @@ namespace
                 snprintf(info.key_type, sizeof(info.key_type), "RSA %u", static_cast<unsigned>(bits));
             if (info.key_type[0] == '\0')
                 snprintf(err, err_size, "Private key: only ECDSA P-256, P-384 or RSA with 2048 to 4096 bits");
-            else if (!key_belongs(chain.pk, key))
+            else if (const web_tls_pair_t pair = pair_verdict(chain.pk, key); pair == web_tls_pair_t::other_key)
                 snprintf(err, err_size, "The private key does not belong to the first certificate of the chain");
-            else
-                ok = fingerprint(chain.raw.p, chain.raw.len, info.fingerprint);
+            else if (pair == web_tls_pair_t::not_checked)
+            {
+                // A refusal for a cause on the device: 503 (Web-API-Documentation.md), "Out of memory" when an allocation
+                // failed meanwhile. Before 2026-12-14 this was 400 "does not belong".
+                if (lacked())
+                    out_of_memory();
+                else
+                {
+                    snprintf(err, err_size, "The private key could not be checked against the certificate (an error of the signature check, such as a lack of memory)");
+                    if (device_side != nullptr)
+                        *device_side = true;
+                }
+            }
+            else if (!(ok = fingerprint(chain.raw.p, chain.raw.len, info.fingerprint)))
+            {
+                if (lacked())
+                    out_of_memory();
+                else
+                {
+                    snprintf(err, err_size, "The fingerprint of the certificate could not be computed");
+                    if (device_side != nullptr)
+                        *device_side = true;
+                }
+            }
         }
         if (ok)
         {
@@ -754,8 +883,11 @@ namespace
     // The stored self-signed certificate (s_self_cert) is positively not the one of the key pk: it does not parse as a
     // certificate, or its key refuses a signature of pk that pk's own public key accepts (web_tls_verdict.h). Anything
     // short of that (no memory, a failed lock or signature, a failed allocation meanwhile in any task): not checked,
-    // the certificate is used as stored (one issued again would have another fingerprint).
-    bool self_cert_other(mbedtls_pk_context &pk)
+    // the certificate is used as stored (one issued again would have another fingerprint). key_fits: the key was found
+    // to fit its own public part (key_fit()). A certificate is issued from that stored public part: for a key that could
+    // not be checked against it, one issued again because the certificate's key is another would have the same wrong
+    // public key when the key is damaged, so it is used unchecked (the next start checks the key again).
+    bool self_cert_other(mbedtls_pk_context &pk, bool key_fits)
     {
         mbedtls_x509_crt *crt = static_cast<mbedtls_x509_crt *>(calloc(1, sizeof(mbedtls_x509_crt))); // not on the stack
         if (crt == nullptr)
@@ -774,6 +906,11 @@ namespace
         {
             ESP_LOGW(TAG, "The stored self-signed certificate does not parse (-0x%04x): it is issued again", static_cast<unsigned>(-parsed));
             return true;
+        }
+        if (pair == web_tls_pair_t::other_key && !key_fits)
+        {
+            ESP_LOGW(TAG, "The stored self-signed certificate does not belong to the stored key, which could not be checked against its own public key: it is used unchecked");
+            return false;
         }
         if (pair == web_tls_pair_t::other_key)
         {
@@ -814,7 +951,7 @@ namespace
             ESP_LOGE(TAG, "The stored self-signed key could not be parsed (-0x%04x, an allocation failed meanwhile)", static_cast<unsigned>(-parsed));
             not_read = true;
         }
-        const bool key_ok = key == web_tls_parse_t::ok;
+        bool key_ok = key == web_tls_parse_t::ok;
         // A stored key or certificate that could not be read or parsed (lack of memory, an NVS error) is not made anew:
         // a new one would be stored over it, with a new fingerprint that every browser would have to accept again. No
         // identity at this start then: no settings page until the next start (as without the namespace). NTP, PTP and
@@ -830,11 +967,27 @@ namespace
             s_self_cert_length = 0;
             return false;
         }
+        // A key that parses but whose private value does not give the public key stored with it is damaged as well
+        // (key_fit(), web_tls_fit_verdict()): a certificate issued for the stored public key never fits it, and every TLS
+        // handshake would fail at every start (S2 of the independent check of ESP32-WebTherm, measured there). A key that
+        // could not be checked is used as before.
+        web_tls_fit_t fit = web_tls_fit_t::unchecked;
+        if (key_ok)
+        {
+            fit = key_fit(pk);
+            if (fit == web_tls_fit_t::damaged)
+            {
+                key_ok = false;
+                ESP_LOGW(TAG, "The stored self-signed key does not fit its own public key: a new key is made");
+            }
+            else if (fit == web_tls_fit_t::unchecked)
+                ESP_LOGW(TAG, "The stored self-signed key could not be checked against its own public key: it is used unchecked");
+        }
         bool ok = key_ok && have_cert && name != web_tls_name_t::other;
         // Key, certificate and name are three writes: a new key (made when the stored one was missing or unreadable)
         // whose certificate write then failed or was cut off leaves the certificate of the former key, and with that
         // pair every TLS handshake fails. Such a certificate is issued again for the stored key.
-        if (ok && self_cert_other(pk))
+        if (ok && self_cert_other(pk, fit == web_tls_fit_t::fits))
             ok = false;
 
         if (!ok)
@@ -969,9 +1122,9 @@ bool web_tls_load_or_create(const char *fqdn, web_tls_identity_t &identity)
     return true;
 }
 
-bool web_tls_check_own(const char *cert_pem, const char *key_pem, web_tls_info_t &info, char *err, size_t err_size)
+bool web_tls_check_own(const char *cert_pem, const char *key_pem, web_tls_info_t &info, char *err, size_t err_size, bool *device_side)
 {
-    return check(cert_pem, key_pem != nullptr && key_pem[0] != '\0' ? key_pem : s_own_key, info, err, err_size);
+    return check(cert_pem, key_pem != nullptr && key_pem[0] != '\0' ? key_pem : s_own_key, info, err, err_size, device_side);
 }
 
 void web_tls_set_nvs(bool own, const char *cert_pem, const char *key_pem, size_t &new_entries, size_t &old_entries)
@@ -1016,12 +1169,27 @@ void web_tls_set_nvs(bool own, const char *cert_pem, const char *key_pem, size_t
     nvs_close(handle);
 }
 
-bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_identity_t &identity, char *err, size_t err_size)
+bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_identity_t &identity, char *err, size_t err_size, bool *device_side)
 {
+    if (device_side != nullptr)
+        *device_side = false;
+    // A refusal for lack of memory before anything is written: "Out of memory", a cause on the device (503, as every
+    // refusal without memory; from ESP32-WebTherm 273da83 and 54dc4f1)
+    const auto out_of_memory = [&] {
+        snprintf(err, err_size, "Out of memory");
+        if (device_side != nullptr)
+            *device_side = true;
+    };
     nvs_handle_t handle = 0;
-    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE_PURGE, &handle) != ESP_OK)
+    const unsigned failures = failed_allocations();
+    const esp_err_t open_err = nvs_open(NVS_NAMESPACE, NVS_READWRITE_PURGE, &handle);
+    if (open_err != ESP_OK)
     {
-        snprintf(err, err_size, "The certificate could not be stored (NVS)");
+        // nvs_open() allocates the handle
+        if (open_err == ESP_ERR_NO_MEM || failed_allocations() != failures)
+            out_of_memory();
+        else
+            snprintf(err, err_size, "The certificate could not be stored (NVS)");
         return false;
     }
     esp_err_t result = ESP_OK;
@@ -1032,14 +1200,14 @@ bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_id
     if (own && info == nullptr)
     {
         nvs_close(handle);
-        snprintf(err, err_size, "Out of memory");
+        out_of_memory();
         return false;
     }
     if (own)
     {
         const char *cert = cert_pem != nullptr && cert_pem[0] != '\0' ? cert_pem : s_own_cert;
         const char *key = key_pem != nullptr && key_pem[0] != '\0' ? key_pem : s_own_key;
-        if (!check(cert, key, *info, err, err_size))
+        if (!check(cert, key, *info, err, err_size, device_side))
         {
             big_delete(info);
             nvs_close(handle);
@@ -1050,14 +1218,28 @@ bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_id
         const bool changed = s_own_differs || s_own_cert == nullptr || s_own_key == nullptr || strcmp(cert, s_own_cert) != 0 || strcmp(key, s_own_key) != 0;
         new_cert = copy_text(cert);
         new_key = copy_text(key);
-        result = new_cert == nullptr || new_key == nullptr ? ESP_ERR_NO_MEM : ESP_OK;
-        if (result == ESP_OK && changed)
+        // Without memory for the copies nothing is written (before 2026-12-14: 400 "The certificate could not be stored
+        // (NVS: ESP_ERR_NO_MEM)", 500 in the import)
+        if (new_cert == nullptr || new_key == nullptr)
+        {
+            big_delete(info);
+            free_secret(new_cert);
+            free_secret(new_key);
+            nvs_close(handle);
+            out_of_memory();
+            return false;
+        }
+        if (changed)
         {
             bool room = true;
-            result = store_pair(handle, new_cert, new_key, pair_stored, room, err, err_size);
-            // Refused for lack of room before anything is written: NVS stays as it is
-            if (!room)
+            bool no_memory = false;
+            result = store_pair(handle, new_cert, new_key, pair_stored, room, no_memory, err, err_size);
+            // Refused for lack of room or of memory before anything is written: NVS stays as it is (P1 of the check of
+            // ESP32-WebTherm: without the buffer for the new pair this was 400 "... (NVS: ESP_ERR_NO_MEM)")
+            if (!room || no_memory)
             {
+                if (no_memory)
+                    out_of_memory();
                 big_delete(info);
                 free_secret(new_cert);
                 free_secret(new_key);

@@ -937,6 +937,8 @@
     'Private key: encrypted; export it without a password': 'Privater Schlüssel: verschlüsselt; ohne Passwort exportieren',
     'Private key: only ECDSA P-256, P-384 or RSA with 2048 to 4096 bits': 'Privater Schlüssel: nur ECDSA P-256, P-384 oder RSA mit 2048 bis 4096 Bit',
     'The private key does not belong to the first certificate of the chain': 'Der private Schlüssel gehört nicht zum ersten Zertifikat der Kette',
+    'The private key could not be checked against the certificate (an error of the signature check, such as a lack of memory)': 'Der private Schlüssel konnte nicht gegen das Zertifikat geprüft werden (ein Fehler der Signaturprüfung, etwa Speichermangel)',
+    'The fingerprint of the certificate could not be computed': 'Der Fingerabdruck des Zertifikats konnte nicht berechnet werden',
     'The certificate could not be stored (NVS)': 'Das Zertifikat konnte nicht gespeichert werden (NVS)',
     'mode: own or self': 'mode: own oder self',
     'certificate and key: text (PEM) expected': 'certificate und key: Text (PEM) erwartet',

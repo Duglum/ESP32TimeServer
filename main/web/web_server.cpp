@@ -3528,6 +3528,7 @@ namespace
         char err[192] = "";
         bool ok = false;
         bool own = false;
+        bool device_side = false; // a refusal for a cause on the device (a lack of memory, a check that could not be made)
         web_tls_identity_t identity{};
         if (!cJSON_IsString(mode) || (strcmp(mode->valuestring, "own") != 0 && strcmp(mode->valuestring, "self") != 0))
             snprintf(err, sizeof(err), "mode: own or self");
@@ -3535,10 +3536,11 @@ namespace
             snprintf(err, sizeof(err), "certificate and key: text (PEM) expected");
         else
             ok = web_tls_set(own, own && certificate != nullptr ? certificate->valuestring : nullptr, own && key != nullptr ? key->valuestring : nullptr,
-                             identity, err, sizeof(err));
+                             identity, err, sizeof(err), &device_side);
         cJSON_Delete(root);
+        // A refusal for a cause on the device is 503, as every refusal without memory (Web-API-Documentation.md)
         if (!ok)
-            return send_error(req, "400 Bad Request", err);
+            return send_error(req, device_side ? "503 Service Unavailable" : "400 Bad Request", err);
         use_identity(identity);
         cJSON *reply = cJSON_CreateObject();
         cJSON_AddBoolToObject(reply, "ok", true);
@@ -3804,14 +3806,16 @@ namespace
             no_memory = true;
         }
         // The certificate is checked with the rest, before anything is applied
+        bool tls_device_side = false;
         if (!ok || !settings_valid(sets->candidate, err, sizeof(err)) ||
             !login_change_allowed(token, sets->running, sets->candidate, err, sizeof(err), false) ||
-            (tls_own && !web_tls_check_own(tls_cert, tls_key, *tls_info, err, sizeof(err))))
+            (tls_own && !web_tls_check_own(tls_cert, tls_key, *tls_info, err, sizeof(err), &tls_device_side)))
         {
             big_delete(tls_info);
             free_tls();
             big_delete(sets);
-            return send_error(req, no_memory ? "503 Service Unavailable" : "400 Bad Request", err);
+            // The own certificate refused for a cause on the device: 503 with its text, as /api/tls
+            return send_error(req, no_memory || tls_device_side ? "503 Service Unavailable" : "400 Bad Request", err);
         }
         big_delete(tls_info);
         // The password and the TOTP tokens: checked before anything is stored. A change of the network settings is
@@ -3997,12 +4001,13 @@ namespace
         if (has_tls)
         {
             web_tls_identity_t identity{};
-            const bool stored = web_tls_set(tls_own, tls_cert, tls_key, identity, err, sizeof(err));
+            bool device_side = false;
+            const bool stored = web_tls_set(tls_own, tls_cert, tls_key, identity, err, sizeof(err), &device_side);
             free_tls();
             if (!stored)
             {
                 big_delete(sets);
-                return send_error(req, "500 Internal Server Error", err);
+                return send_error(req, device_side ? "503 Service Unavailable" : "500 Internal Server Error", err);
             }
             tls_changed = strcmp(identity.fingerprint, s_identity.fingerprint) != 0;
             use_identity(identity);
