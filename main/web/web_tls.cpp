@@ -1196,6 +1196,7 @@ bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_id
     char *new_cert = nullptr;
     char *new_key = nullptr;
     bool pair_stored = false;
+    unsigned write_failures = failed_allocations(); // counted again right before the writes (below)
     web_tls_info_t *info = own ? big_new<web_tls_info_t>() : nullptr; // about 1 kB: not on the task stack
     if (own && info == nullptr)
     {
@@ -1229,6 +1230,7 @@ bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_id
             out_of_memory();
             return false;
         }
+        write_failures = failed_allocations();
         if (changed)
         {
             bool room = true;
@@ -1264,7 +1266,18 @@ bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_id
         big_delete(info);
         free_secret(new_cert);
         free_secret(new_key);
-        snprintf(err, err_size, "The certificate could not be stored (NVS: %s)", esp_err_to_name(result));
+        // A lack of memory while writing (NVS's own allocations: ESP_ERR_NO_MEM, or any error while a heap allocation
+        // failed) is a cause on the device (503; from ESP32-WebTherm b1177fd, measured here on 2026-12-14: a failed
+        // allocation of nvs::HashList::insert() during the write of a new pair). NVS adds an item to its hash list
+        // before it writes it, and a blob changes all or nothing: with the new pair not stored nothing changed ("Out of
+        // memory"); with the pair stored the text says what NVS holds.
+        const bool no_memory = result == ESP_ERR_NO_MEM || failed_allocations() != write_failures;
+        if (no_memory && device_side != nullptr)
+            *device_side = true;
+        if (no_memory && !pair_stored)
+            snprintf(err, err_size, "Out of memory");
+        else
+            snprintf(err, err_size, "The certificate could not be stored (NVS: %s)", esp_err_to_name(result));
         return false;
     }
     if (own)

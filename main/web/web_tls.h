@@ -62,7 +62,8 @@ bool web_tls_check_own(const char *cert_pem, const char *key_pem, web_tls_info_t
 // own: stores the chain and key (checked again; cert_pem or key_pem nullptr or "" keeps the stored one) and uses them.
 // !own: uses the self-signed identity, the own data stays stored. Fills identity with the one in use now. device_side:
 // as for web_tls_check_own(), also for NVS that cannot be opened for lack of memory and for the copies of chain and key
-// or the buffer of the pair without memory (nothing written then).
+// or the buffer of the pair without memory (nothing written then), and for a write that NVS refuses for lack of
+// memory (ESP_ERR_NO_MEM, or any error while a heap allocation failed: "Out of memory" when the new pair is not stored).
 bool web_tls_set(bool own, const char *cert_pem, const char *key_pem, web_tls_identity_t &identity, char *err, size_t err_size, bool *device_side = nullptr);
 // The NVS entries (32 bytes) web_tls_set() with the same arguments writes at most and frees at least (the import of a
 // configuration file checks the room of all its writes before the first one: auth_import_nvs_needed())
