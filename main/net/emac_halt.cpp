@@ -41,6 +41,25 @@
 // up again from the reset state as after every restart before.
 // Registers per target as in ESP-IDF's hal/emac_ll.h (emac_ll_enable_bus_clock(), emac_ll_reset_register()); the
 // ESP32-S31 variant is compiled only, it never ran on hardware.
+//
+// The wrap of cache_hal_init() also carries a workaround for ESP-IDF issue 19369
+// (https://github.com/espressif/esp-idf/issues/19369, open): ESP-IDF 6.1.1's cache_hal_init() sets the preload strategy
+// ("undef_op") of all caches to 2 (hal/cache_hal.c 115-116, only for a minimum chip revision >= v3.0,
+// hal/esp32p4/include/hal/cache_ll.h 1046-1061). Espressif says in the issue that L1 D-cache values 1 to 3 can livelock
+// on every ESP32-P4 revision when one core reads the same cached address in a tight loop while the other core misses in
+// the D-cache, and that 0 is the safe value. Users in the issue found the core's DBUS timeout bit set at such faults
+// (the bus timeout ends the access of the missing core with a Load/Store access fault); this project's test probe
+// measured the same (HP_SYSTEM CORE0 DBUS timeout set at every fault it caught). Measured on the test board (v3.2): at
+// the start, while core 1 waits for the scheduler (app_startup.c 112) and core 0 creates the main task, at a rate that
+// depends on the code layout (0 of 1350 starts of one release image, 20 of 400 of the same image with about 1 KiB of
+// test code added, 15 of 400 of a test image), and 0 of 400 with the L1 D-cache value set back to 0 (that test image),
+// the time path unchanged. The same loop runs at every flash operation (spi_flash/cache_utils.c 103 and 175: NVS
+// writes, updates, the core dump), so a fault while the time server runs is possible too (read, not seen; Espressif:
+// once the system runs the tick interrupt can break the lock, so it is less likely there). The value is set back to 0
+// right after cache_hal_init(), on core 0 before core 1 is started. It only orders cache preloads against demand
+// fetches; this firmware does not preload (in ESP-IDF 6.1.1 only the RGB LCD driver does). Remove it with an ESP-IDF
+// release whose cache_hal_init() no longer sets a non-zero L1 D-cache undef_op (Espressif in the open issue: to be
+// fixed in v6.1 and v6.2; ESP-IDF 6.1.1 still sets it).
 
 #include "emac_halt.h"
 
@@ -56,6 +75,7 @@ extern "C"
 #include "soc/emac_mac_struct.h"
 #include "soc/hp_sys_clkrst_struct.h"
 #if CONFIG_IDF_TARGET_ESP32P4
+#include "hal/cache_ll.h"
 #include "soc/lp_clkrst_struct.h"
 #elif CONFIG_IDF_TARGET_ESP32S31
 #include "soc/cnnt_sys_struct.h"
@@ -138,6 +158,11 @@ extern "C"
         if (s_start_state == emac_start_state_t::not_checked)
             s_start_state = halt() ? emac_start_state_t::stopped : emac_start_state_t::idle;
         __real_cache_hal_init(config);
+#if CONFIG_IDF_TARGET_ESP32P4 && CONFIG_ESP_REV_MIN_FULL >= 300
+        // Workaround for ESP-IDF issue 19369 (see the head of this file): L1 D-cache undef_op back to 0, which
+        // cache_hal_init() set to 2 under this same condition. Remove with an ESP-IDF release that no longer does.
+        cache_ll_preload_set_strategy(1, CACHE_TYPE_DATA, CACHE_LL_ID_ALL, CACHE_LL_PRELOAD_UNTIL_FETCH_DONE);
+#endif
     }
 }
 
