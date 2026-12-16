@@ -43,23 +43,27 @@
 // ESP32-S31 variant is compiled only, it never ran on hardware.
 //
 // The wrap of cache_hal_init() also carries a workaround for ESP-IDF issue 19369
-// (https://github.com/espressif/esp-idf/issues/19369, open): ESP-IDF 6.1.1's cache_hal_init() sets the preload strategy
-// ("undef_op") of all caches to 2 (hal/cache_hal.c 115-116, only for a minimum chip revision >= v3.0,
-// hal/esp32p4/include/hal/cache_ll.h 1046-1061). Espressif says in the issue that L1 D-cache values 1 to 3 can livelock
-// on every ESP32-P4 revision when one core reads the same cached address in a tight loop while the other core misses in
-// the D-cache, and that 0 is the safe value. Users in the issue found the core's DBUS timeout bit set at such faults
-// (the bus timeout ends the access of the missing core with a Load/Store access fault); this project's test probe
-// measured the same (HP_SYSTEM CORE0 DBUS timeout set at every fault it caught). Measured on the test board (v3.2): at
-// the start, while core 1 waits for the scheduler (app_startup.c 112) and core 0 creates the main task, at a rate that
+// (https://github.com/espressif/esp-idf/issues/19369, open): ESP-IDF 6.1.1's cache_hal_init() sets the field undef_op
+// of all caches to 2 (hal/cache_hal.c 115-116, only for a minimum chip revision >= v3.0,
+// hal/esp32p4/include/hal/cache_ll.h 1046-1061). ESP-IDF's cache_ll calls it the preload strategy; the register
+// description (soc/esp32p4/register/hw_ver3/soc/cache_struct.h 76-82) calls bits 1:0 the arbitration mode: 0
+// round-robin, the bus held until the data fetch completes; 1 round-robin, the bus released after the request; 2 and 3
+// random arbitration. Espressif says in the issue that L1 D-cache values 1 to 3 can livelock on every ESP32-P4 revision
+// when one core reads the same cached address in a tight loop and the other core has a cache miss, and that 0 is the
+// safest value. Users in the issue found the core's DBUS timeout bit set at such faults (a bus timeout then ends the
+// access of the core with the cache miss, which raises a Load/Store access fault); this project's test probe measured
+// the same (HP_SYSTEM CORE0 DBUS timeout set at every fault it caught). Measured on the test board (v3.2): at the
+// start, while core 1 waits for the scheduler (app_startup.c 112) and core 0 creates the main task, at a rate that
 // depends on the code layout (0 of 1350 starts of one release image, 20 of 400 of the same image with about 1 KiB of
 // test code added, 15 of 400 of a test image), and 0 of 400 with the L1 D-cache value set back to 0 (that test image),
 // the time path unchanged. The same loop runs at every flash operation (spi_flash/cache_utils.c 103 and 175: NVS
 // writes, updates, the core dump), so a fault while the time server runs is possible too (read, not seen; Espressif:
 // once the system runs the tick interrupt can break the lock, so it is less likely there). The value is set back to 0
-// right after cache_hal_init(), on core 0 before core 1 is started. It only orders cache preloads against demand
-// fetches; this firmware does not preload (in ESP-IDF 6.1.1 only the RGB LCD driver does). Remove it with an ESP-IDF
-// release whose cache_hal_init() no longer sets a non-zero L1 D-cache undef_op (Espressif in the open issue: to be
-// fixed in v6.1 and v6.2; ESP-IDF 6.1.1 still sets it).
+// right after cache_hal_init(), on core 0 before core 1 is started. Cost: Espressif says in the issue that 0 has some
+// impact on performance and that some applications with a high cache-miss rate may run slower than with 2; the time
+// path was measured unchanged here (above). Remove it with an ESP-IDF release whose cache_hal_init() no longer sets a
+// non-zero L1 D-cache undef_op (Espressif in the open issue: to be fixed in v6.1 and v6.2; ESP-IDF 6.1.1 still sets
+// it).
 
 #include "emac_halt.h"
 
