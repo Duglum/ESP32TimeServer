@@ -101,13 +101,17 @@ $targets = [ordered]@{
         "$here\stubs\host_stubs.c")
     # The estimate of the transmit delay of basic mode NTP answers (the T3 compensation)
     tx_delay_rule_test = @("$here\tx_delay_rule_test.cpp", "$main\custom\tx_delay_rule.cpp")
+    # Which PPS edges the clock discipline uses
+    pps_edge_gate_test = @("$here\pps_edge_gate_test.cpp", "$main\custom\pps_edge_gate.cpp")
+    # The local time of a PPS edge from its capture ticks, with the edge gate: late interrupts during flash writes
+    pps_edge_anchor_test = @("$here\pps_edge_anchor_test.cpp", "$main\custom\pps_edge_anchor.cpp", "$main\custom\pps_edge_gate.cpp")
     # The short answers of the web API without allocation (from ESP32-WebTherm), against cJSON
     json_reply_test = @("$here\json_reply_test.cpp", "$main\core\json_reply.cpp", "$main\core\json_writer.cpp", "$cjson\cJSON.c")
     # cJSON trees when memory is short: an item that cannot be added is deleted (from ESP32-WebTherm)
     json_tree_test = @("$here\json_tree_test.cpp", "$main\core\json_tree.cpp", "$cjson\cJSON.c")
 }
 # Test programs without a fuzz target
-$no_fuzz = @('ptp_selection_test', 'mqtt_queue_test', 'ntp_auth_test', 'ptp_auth_test', 'nvs_hash_test', 'record_mark_test', 'nvs_state_test', 'nvs_purge_test', 'json_reply_test', 'tx_delay_rule_test', 'json_tree_test')
+$no_fuzz = @('ptp_selection_test', 'mqtt_queue_test', 'ntp_auth_test', 'ptp_auth_test', 'nvs_hash_test', 'record_mark_test', 'nvs_state_test', 'nvs_purge_test', 'json_reply_test', 'tx_delay_rule_test', 'pps_edge_gate_test', 'pps_edge_anchor_test', 'json_tree_test')
 # Test programs with TF-PSA-Crypto
 $with_psa = @('radius_test', 'totp_test', 'auth_config_test', 'auth_transfer_test')
 

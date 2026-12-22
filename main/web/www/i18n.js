@@ -110,6 +110,11 @@
     '{d} long, ended at uptime {t}: served time {e} ns off when the PPS came back ({n} since the start)':
       '{d} lang, Ende bei Laufzeit {t}: ausgegebene Zeit lag bei Rückkehr des PPS {e} ns daneben ({n} seit dem Start)',
     'none since the start': 'keiner seit dem Start',
+    'PPS edges': 'PPS-Flanken',
+    'every edge used since the start': 'jede Flanke seit dem Start verwendet',
+    'not used: {i} at a wrong interval, {p} too far off the clock, {r} while the PPS was checked after a loss, {g} without GNSS time; the last one at uptime {t}':
+      'nicht verwendet: {i} mit falschem Abstand, {p} zu weit neben der Uhr, {r} während der Prüfung des PPS nach einem Verlust, {g} ohne GNSS-Zeit; die letzte bei Laufzeit {t}',
+    'followed again after a loss: {n}': 'nach einem Verlust wieder gefolgt: {n}',
     'Replies': 'Antworten',
     'Interleaved lookup': 'Interleaved-Zuordnung',
     'Basic mode TX delay': 'TX-Verzögerung Basic Mode',

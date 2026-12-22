@@ -56,6 +56,8 @@
 
 #include "custom/app_metadata.h"
 #include "custom/crash_dump.h"
+#include "custom/pps_edge_anchor.h"
+#include "custom/pps_edge_gate.h"
 #include "custom/tx_delay_rule.h"
 #include "sys/cjson_mem.h"
 #include "sys/heap_new.h"
@@ -2013,6 +2015,11 @@ static std::atomic<bool> s_gnss_locked{false};
 static std::atomic<int64_t> s_gnss_lock_started_us{0};
 static std::atomic<int64_t> s_gnss_locked_total_us{0};
 static std::atomic<bool> s_pps_discipline_active{false};
+// PPS edges the discipline did not use, by reason (index: pps_edge_verdict_t), uptime of the last one (s, 0 = none), and
+// how often the PPS was followed again after a loss (diagnostics)
+static std::atomic<uint32_t> s_pps_edge_verdicts[PPS_EDGE_VERDICTS]{};
+static std::atomic<uint32_t> s_pps_last_unused_edge_s{0};
+static std::atomic<uint32_t> s_pps_reacquired{0};
 static std::atomic<bool> s_gnss_recovery_in_progress{false};
 static std::atomic<int64_t> s_last_gnss_recovery_us{0};
 
@@ -3396,7 +3403,7 @@ static bool gnss_recently_valid(int64_t now_us)
 }
 
 static constexpr uint8_t NTP_REPLY_TEMPLATE[NTP_PACKET_SIZE] = {
-    0, 0, 4, static_cast<uint8_t>(NTP_PRECISION_EXPONENT),
+    0, 0, 0, static_cast<uint8_t>(NTP_PRECISION_EXPONENT),
     0, 0, 0, 0,
     0, 0, 0, static_cast<uint8_t>(NTP_ROOT_DISPERSION)};
 
@@ -3406,6 +3413,7 @@ static void build_ntp_reply(const uint8_t *request, uint8_t *reply, uint8_t vers
 
     reply[0] = static_cast<uint8_t>((status.leap_indicator << 6) | (version << 3) | 4);
     reply[1] = status.stratum;
+    reply[2] = request[2]; // poll: the value of the client (RFC 5905 A.5.3, fast_xmit)
     reply[8] = static_cast<uint8_t>(status.root_dispersion >> 24);
     reply[9] = static_cast<uint8_t>(status.root_dispersion >> 16);
     reply[10] = static_cast<uint8_t>(status.root_dispersion >> 8);
@@ -7044,16 +7052,12 @@ static void ptp_diag_publish()
 
 static void pps_discipline_task(void *parameter)
 {
-    static constexpr int64_t ppsTimeoutUs = 3500000;          // 3.5 s: PPS missing timeout
     static constexpr int64_t maxPhaseErrorUsToCorrect = 250000; // do not correct if the phase error is huge
     static constexpr int64_t minAppliedCorrectionUs = 1;
     static constexpr double settledPhaseUs = 200.0;           // below this the clock counts as settled
     static constexpr int freqCap = 17;                        // frequency window: at most 16 s
     static constexpr int freqMinSeconds = 4;                  // first estimate after 4 s
-    static constexpr int anchorWindow = 64;                   // edges used for the central value of the interrupt latency
     static constexpr double maxPlausiblePpm = 200.0;
-    static constexpr double spikeLimitUs = 50.0;              // tolerated deviation of a PPS interval from the expected one
-    static constexpr int maxSpikes = 3;                       // after this many spikes in a row the edges are trusted again
     static constexpr int64_t gnssTrustAfterUs = 5000000;      // review Z-05: the GNSS has to be valid this long again
 
     struct TickSample
@@ -7061,25 +7065,15 @@ static void pps_discipline_task(void *parameter)
         int64_t seq;
         uint64_t ticks;
     };
-    TickSample hist[freqCap]{};
+    // static: the PPS task has little stack
+    static TickSample hist[freqCap];
     int hist_count = 0;
-    static double anchor_d[anchorWindow]; // static: the PPS task has little stack
-    static double anchor_sorted[anchorWindow];
-    int anchor_count = 0;
-    int anchor_head = 0;
-    int64_t anchor_ref_ns = 0; // anchor_d is relative to this (integer part of the first d of the window)
-
-    bool have_last = false;
-    uint32_t last_ticks = 0;
-    uint64_t unwrapped = 0;
+    static pps_edge_anchor_t anchor; // local time of the edges from their ticks
+    static pps_edge_gate_t gate;     // which edges are used
     int64_t seq = 0;
     double carry_us = 0.0;
     double est_ppm = 0.0;
-    (void)est_ppm; // only read by the debug log
     bool est_valid = false; // a frequency estimate exists (it is kept as holdover value when the PPS is lost)
-    int spike_count = 0;    // PPS edges in a row that were ignored as spikes
-    int64_t last_pps_us = 0;
-    bool logged_active = false;
     bool gnss_untrusted = false;   // review Z-05: the edges are ignored, the GNSS time is not valid
     int64_t gnss_valid_since_us = 0; // start of the current GNSS validity while the edges are ignored
 #if DEBUG_ENABLED
@@ -7087,82 +7081,74 @@ static void pps_discipline_task(void *parameter)
 #endif
 
     // PPS lost (or not followed, review Z-05): holdover of the PTP clock, the reply status takes the holdover path
-    // (sync state: PPS not active, last pulse = last edge used); the estimators start again with the next edge used
-    const auto enter_pps_holdover = [&](int64_t now_us)
+    // (sync state: PPS not active, last pulse = last edge used). Called once per loss (see pps_edge_gate_timeout). The
+    // estimators start again with the next edge used (edge.restart), ppb stays as the holdover value and the
+    // compensation keeps running with the last anchor.
+    const auto enter_pps_holdover = [](int64_t now_us)
     {
-        if (logged_active)
-        {
 #if PTP_FREE_RUNNING
-            // Holdover: keep the PTP clock on its estimated rate, stop the offset correction
-            if (xSemaphoreTake(s_time_mutex, pdMS_TO_TICKS(20)) == pdTRUE)
-            {
-                ptp_servo_holdover();
-                xSemaphoreGive(s_time_mutex);
-                ptp_diag_publish();
-            }
-#endif
+        // Holdover: keep the PTP clock on its estimated rate, stop the offset correction
+        if (xSemaphoreTake(s_time_mutex, pdMS_TO_TICKS(20)) == pdTRUE)
+        {
+            ptp_servo_holdover();
+            xSemaphoreGive(s_time_mutex);
+            ptp_diag_publish();
         }
-        logged_active = false;
+#endif
         s_pps_discipline_active.store(false);
         sync_state_note_pps_timeout(now_us);
-
-        // Restart the estimators but keep ppb as the holdover value;
-        // the compensation keeps running with the last anchor.
-        have_last = false;
-        hist_count = 0;
-        anchor_count = 0;
-        anchor_head = 0;
     };
 
     for (;;)
     {
         PpsCaptureEvent capture_event{};
-        if (xQueueReceive(s_pps_timestamp_queue, &capture_event, pdMS_TO_TICKS(1000)) == pdTRUE)
+        // The wait ends with the PPS timeout, so edges that are all rejected do not delay it
+        const int64_t wait_us = pps_edge_gate_wait_us(gate, esp_timer_get_time(), 1000000);
+        const bool captured = xQueueReceive(s_pps_timestamp_queue, &capture_event,
+                                            pdMS_TO_TICKS(static_cast<uint32_t>((wait_us + 999) / 1000))) == pdTRUE;
+        // Time of the edge from its capture ticks: the interrupt comes tens of ms late while the flash is erased or
+        // written (every upload, a Save), and that must not make a good edge look wrong
+        const pps_edge_place_t place = captured ? pps_edge_anchor_place(anchor, capture_event.cap_ticks, capture_event.isr_local_ns,
+                                                                        s_pps_capture_hz)
+                                                : pps_edge_place_t{};
+        const int64_t now_us = captured ? floor_div(place.local_ns, 1000) : esp_timer_get_time();
+        if (pps_edge_gate_timeout(gate, now_us))
+        {
+#if DEBUG_ENABLED
+            ESP_LOGW(TAG, "PPS discipline inactive (PPS signal unavailable).");
+#endif
+            enter_pps_holdover(now_us);
+        }
+        if (captured)
         {
             const int64_t edge_us = capture_event.approximate_edge_us; // ISR time (noisy), whole microseconds
             const uint32_t ticks = capture_event.cap_ticks;            // hardware ticks (exact)
             const double hz = static_cast<double>(s_pps_capture_hz);
 
-            // ---- 0. Spike rejection ----
-            // Once the frequency is known, the interval to the previous edge is predictable to a few hundred ns.
-            // An edge that is far off (glitch, spurious pulse) is ignored completely: it does not touch the estimators,
-            // the system clock, the model or the sync state. After maxSpikes in a row the edges are trusted again
-            // (the PPS itself may have moved) and the estimators start over.
-            bool spike_accepted = false;
-            if (have_last && est_valid)
-            {
-                const uint32_t gap_ticks = ticks - last_ticks;
-                const int64_t gap_s = llround(static_cast<double>(gap_ticks) / hz);
-                bool spike = (gap_s == 0); // two edges within half a second
-                if (gap_s >= 1 && gap_s <= 3)
-                {
-                    const double expected_ticks = static_cast<double>(gap_s) * hz * (1.0 + est_ppm * 1e-6);
-                    spike = fabs(static_cast<double>(gap_ticks) - expected_ticks) / hz * 1e6 > spikeLimitUs;
-                }
-                if (spike)
-                {
-                    if (spike_count < maxSpikes)
-                    {
-                        ++spike_count;
-#if DEBUG_ENABLED
-                        ESP_LOGW(TAG, "PPS spike ignored (%d of %d): interval %.6f s", spike_count, maxSpikes,
-                                 static_cast<double>(gap_ticks) / hz);
-#endif
-                        continue;
-                    }
-                    spike_accepted = true;
-                }
-            }
-            spike_count = 0;
+            // ---- 0. Which edges are used ----
+            // The gates in their order; an edge that does not pass one of them changes nothing (estimators, system
+            // clock, model clock, PTP servo, sync state):
+            //  a. PPS timeout, above, before every edge and after every wait: no edge used for 3.5 s, whether none came or
+            //     all of them were rejected -> holdover, once per loss
+            //  b. GNSS validity (review Z-05): GNSS time not valid -> holdover, and trusted again only after
+            //     gnssTrustAfterUs of valid GNSS time
+            //  c. edge gate (custom/pps_edge_gate.h): while the PPS is followed, the interval to the last used edge
+            //     (50 us) and the phase against the model clock (1 ms); after a or b, 3 consistent edges in a row with
+            //     valid GNSS time (they may lie within the time of b) and a phase of at most 250 ms
+            // After them, as before: the phase correction needs the time set and not being set right now, and the
+            // system clock within maxPhaseErrorUsToCorrect. A re-lock after a holdover has no phase step (4.31): the servo
+            // continues from its holdover mapping.
 
             // ---- 0b. GNSS validity (review Z-05) ----
             // A PPS without valid GNSS time (e.g. a u-blox time pulse without fix, which runs on the receiver's own
             // clock) is not followed: from the first edge with the GNSS time older than Gnss_Validity_Timeout_Us the
             // edges are ignored as if the PPS were lost (holdover, the same reply status), until the GNSS time is
             // valid again for gnssTrustAfterUs. Only once the time was set: before that the GNSS validity is not known.
-            if (s_time_has_been_set.load(std::memory_order_acquire))
+            const bool time_set = s_time_has_been_set.load(std::memory_order_acquire);
+            bool gnss_valid = false;
+            if (time_set)
             {
-                const bool gnss_valid = gnss_recently_valid(edge_us);
+                gnss_valid = gnss_recently_valid(edge_us);
                 if (!gnss_valid)
                     gnss_valid_since_us = 0;
                 else if (gnss_valid_since_us == 0)
@@ -7171,18 +7157,44 @@ static void pps_discipline_task(void *parameter)
                 {
                     gnss_untrusted = true;
                     ESP_LOGW(TAG, "PPS not followed: GNSS time not valid (holdover)");
-                    enter_pps_holdover(edge_us);
+                    if (pps_edge_gate_drop(gate))
+                        enter_pps_holdover(edge_us);
                 }
                 else if (gnss_untrusted && gnss_valid && edge_us - gnss_valid_since_us >= gnssTrustAfterUs)
                 {
                     gnss_untrusted = false;
                     ESP_LOGI(TAG, "PPS followed again: GNSS time valid for %lld s", static_cast<long long>(gnssTrustAfterUs / 1000000LL));
                 }
-                if (gnss_untrusted)
-                    continue;
             }
 
-            last_pps_us = edge_us;
+            // ---- 0c. Edge gate ----
+            // Phase of the edge against the model clock, with the time from the ticks (now_us and place.local_ns are that
+            // time). A valid model was set from a used edge, so the tick timeline exists then.
+            int64_t model_unix_ns = 0;
+            const bool phase_known = place.known && model_ns_at(place.local_ns, model_unix_ns);
+            const int64_t phase_ns = phase_known ? model_unix_ns - floor_div(model_unix_ns + 500000000LL, 1000000000LL) * 1000000000LL : 0;
+            const pps_edge_result_t edge = pps_edge_gate_check(gate, {now_us, ticks, hz, est_ppm, est_valid, time_set, gnss_valid,
+                                                                      !gnss_untrusted, phase_known, phase_ns});
+            if (edge.verdict != pps_edge_verdict_t::used)
+            {
+                s_pps_edge_verdicts[static_cast<size_t>(edge.verdict)].fetch_add(1, std::memory_order_relaxed);
+                s_pps_last_unused_edge_s.store(static_cast<uint32_t>(edge_us / 1000000LL), std::memory_order_relaxed);
+#if DEBUG_ENABLED
+                ESP_LOGW(TAG, "PPS edge not used (reason %d), phase %.1f us", static_cast<int>(edge.verdict),
+                         static_cast<double>(phase_ns) * 1e-3);
+#endif
+                task_stack_checkpoint(PPS_Discipline);
+                continue;
+            }
+            if (edge.reacquired)
+                s_pps_reacquired.fetch_add(1, std::memory_order_relaxed);
+            if (edge.rate_wrong)
+                est_valid = false; // the estimate starts again with the estimators; est_ppm is not read until then
+
+#if DEBUG_ENABLED
+            if (!s_pps_discipline_active.load())
+                ESP_LOGI(TAG, "PPS discipline active.");
+#endif
             s_pps_discipline_active.store(true);
 #if MQTT_ENABLED
             if (mqtt_on())
@@ -7193,44 +7205,25 @@ static void pps_discipline_task(void *parameter)
             sync_state_note_pps_edge(edge_us);
             finish_ntp_request_rate_second();
 
-            if (!logged_active)
+            // ---- 1. Local time of the edge ----
+            // Tick time + central value of (interrupt time - tick time), see custom/pps_edge_anchor.h: the tick timeline and
+            // the window of the central value go on over a loss, so a late interrupt at a re-lock does not move the clock.
+            // The measured interrupt latency (see measure_pps_isr_latency_task) is calculated with the same statistic and
+            // the same timebase, so the shape of the jitter cancels out. A minimum would not do that: its bias depends on
+            // the noise.
+            const pps_edge_time_t edge_time = pps_edge_anchor_use(anchor, place, ticks, capture_event.isr_local_ns, s_pps_capture_hz);
+            const double excess_ns = edge_time.excess_ns; // jitter of this edge relative to the central value
+            if (anchor.count == PPS_ANCHOR_WINDOW)
+                time_diag_add_isr_excess(excess_ns); // diagnostics: histogram of the excess
+            const local_instant_t edge_local{edge_time.ns - static_cast<int64_t>(s_pps_isr_latency_ns.load(std::memory_order_relaxed)),
+                                             edge_time.frac_ns};
+            if (edge.restart || !place.known)
             {
-#if DEBUG_ENABLED
-                ESP_LOGI(TAG, "PPS discipline active.");
-#endif
-                logged_active = true;
-            }
-
-            // ---- 1. Tick bookkeeping ----
-            bool restart = !have_last || spike_accepted;
-            if (have_last)
-            {
-                const uint32_t interval = ticks - last_ticks; // modulo arithmetic handles the 32 bit wrap
-                const double secs = static_cast<double>(interval) / hz;
-                const int64_t n = llround(secs);
-                if (n >= 1 && n <= 3 && fabs(secs - static_cast<double>(n)) < 0.2)
-                {
-                    unwrapped += interval;
-                    seq += n;
-                }
-                else
-                {
-#if DEBUG_ENABLED
-                    ESP_LOGW(TAG, "PPS interval out of bounds (%.6f s); restarting estimators", secs);
-#endif
-                    restart = true;
-                }
-            }
-            if (restart)
-            {
-                unwrapped = 0;
                 seq = 0;
                 hist_count = 0;
-                anchor_count = 0;
-                anchor_head = 0;
             }
-            last_ticks = ticks;
-            have_last = true;
+            else
+                seq += edge.seconds;
 
             // ---- 2. Frequency estimate: sliding window of hardware ticks ----
             if (hist_count == freqCap)
@@ -7238,7 +7231,7 @@ static void pps_discipline_task(void *parameter)
                 memmove(&hist[0], &hist[1], sizeof(TickSample) * (freqCap - 1));
                 hist_count--;
             }
-            hist[hist_count++] = {seq, unwrapped};
+            hist[hist_count++] = {seq, anchor.unwrapped};
             if (hist_count >= 2)
             {
                 const TickSample &o = hist[0];
@@ -7259,47 +7252,11 @@ static void pps_discipline_task(void *parameter)
                 }
             }
 
-            // ---- 3. Anchor of the edge in local time ----
-            // d = ISR time - tick time = constant offset + interrupt latency (+ resolution of the local timebase).
-            // The latency has outliers that are always late, so the central value is the mean of the
-            // lowest 75 % of the last 64 values. The measured interrupt latency (see measure_pps_isr_latency_task)
-            // is calculated with the same statistic and the same timebase, so the shape of the jitter cancels
-            // out. A minimum would not do that: its bias depends on the noise.
-            // In ns. The ISR time and the tick time both grow with the uptime, so d is formed in integers (whole
-            // seconds of ticks) and kept relative to anchor_ref_ns: the doubles of the statistic stay small and exact to
-            // far below 1 ns at any uptime (review Z-13; with doubles of the absolute times the edge was up to 23 ns off
-            // after a year).
-            const uint64_t tick_hz = s_pps_capture_hz;
-            const int64_t tick_whole_ns = static_cast<int64_t>(unwrapped / tick_hz) * 1000000000LL;
-            const double tick_rest_ns = static_cast<double>(unwrapped % tick_hz) * 1e9 / hz;
-            if (anchor_count == 0)
-                anchor_ref_ns = capture_event.isr_local_ns - tick_whole_ns - llround(tick_rest_ns);
-            const double d = static_cast<double>(capture_event.isr_local_ns - tick_whole_ns - anchor_ref_ns) - tick_rest_ns;
-            anchor_d[anchor_head] = d;
-            anchor_head = (anchor_head + 1) % anchorWindow;
-            if (anchor_count < anchorWindow)
-                anchor_count++;
-            for (int i = 0; i < anchor_count; ++i)
-                anchor_sorted[i] = anchor_d[i];
-            std::sort(anchor_sorted, anchor_sorted + anchor_count);
-            const int anchor_keep = std::max(1, (anchor_count * 3) / 4);
-            double anchor_sum = 0.0;
-            for (int i = 0; i < anchor_keep; ++i)
-                anchor_sum += anchor_sorted[i];
-            const double d_central = anchor_sum / anchor_keep;
-            const double excess_ns = d - d_central; // jitter of this edge relative to the central value
-            if (anchor_count == anchorWindow)
-                time_diag_add_isr_excess(excess_ns); // diagnostics: histogram of the excess
-            // Edge = ISR time - excess - interrupt latency = tick time + central value of d - interrupt latency
-            const double edge_sub_ns = tick_rest_ns + d_central;
-            const int64_t edge_sub_whole_ns = llround(edge_sub_ns);
-            const local_instant_t edge_local{tick_whole_ns + anchor_ref_ns + edge_sub_whole_ns -
-                                                 static_cast<int64_t>(s_pps_isr_latency_ns.load(std::memory_order_relaxed)),
-                                             edge_sub_ns - static_cast<double>(edge_sub_whole_ns)};
-
-            // ---- 4. Phase correction ----
+            // ---- 3. Phase correction ----
             if (!s_time_has_been_set.load() || s_time_setting_in_progress.load())
                 continue;
+            if (!pps_edge_anchor_confirmed(anchor))
+                continue; // only after a start during flash activity: the interrupt time of one edge may be late
             if (xSemaphoreTake(s_time_mutex, pdMS_TO_TICKS(20)) != pdTRUE)
                 continue;
 
@@ -7369,6 +7326,7 @@ static void pps_discipline_task(void *parameter)
                 // Model clock: second of the edge + exact esp_timer time of the edge (hardware ticks)
                 model_publish(edge_sec, edge_local.ns,
                               s_clock_ppb.load(std::memory_order_relaxed));
+                pps_edge_gate_clock_set(gate); // from now on the phase of the edges is checked against it
 
                 // Set the system clock anchor only when the clock has settled
                 if (fabs(phase_error_us) <= settledPhaseUs)
@@ -7404,7 +7362,7 @@ static void pps_discipline_task(void *parameter)
             {
                 ESP_LOGI(TAG, "PPS: ppm=%.4f raw_phase=%.2f us resid=%.2f us jitter_excess=%.2f us d_central=%.2f gap=%lld us",
                          est_ppm, phase_error_us, resid_us, excess_ns * 1e-3,
-                         static_cast<double>(anchor_ref_ns) * 1e-3 + d_central * 1e-3, static_cast<long long>(best_gap));
+                         static_cast<double>(anchor.ref_ns) * 1e-3 + anchor.central_ns * 1e-3, static_cast<long long>(best_gap));
 #if PTP_FREE_RUNNING
                 ptp_servo_log_status();
 #else
@@ -7422,18 +7380,6 @@ static void pps_discipline_task(void *parameter)
             }
 #endif
             (void)resid_us; // only read by the debug log
-        }
-        else
-        {
-            const int64_t now_us = esp_timer_get_time();
-            if (last_pps_us != 0 && (now_us - last_pps_us) > ppsTimeoutUs)
-            {
-#if DEBUG_ENABLED
-                if (logged_active)
-                    ESP_LOGW(TAG, "PPS discipline inactive (PPS signal unavailable).");
-#endif
-                enter_pps_holdover(now_us);
-            }
         }
 
         task_stack_checkpoint(PPS_Discipline);
@@ -12833,6 +12779,16 @@ void app_get_diag(web_diag_t &diag)
     }
 #endif
 #endif
+    const auto edges_not_used = [](pps_edge_verdict_t reason)
+    { return s_pps_edge_verdicts[static_cast<size_t>(reason)].load(std::memory_order_relaxed); };
+    diag.pps_edges_interval = edges_not_used(pps_edge_verdict_t::interval);
+    diag.pps_edges_phase = edges_not_used(pps_edge_verdict_t::phase);
+    diag.pps_edges_reacquire = edges_not_used(pps_edge_verdict_t::reacquire);
+    diag.pps_edges_no_gnss = edges_not_used(pps_edge_verdict_t::no_gnss);
+    const uint32_t last_unused_s = s_pps_last_unused_edge_s.load(std::memory_order_relaxed);
+    diag.pps_last_unused_s = last_unused_s != 0 ? static_cast<int64_t>(last_unused_s) : -1;
+    diag.pps_reacquired = s_pps_reacquired.load(std::memory_order_relaxed);
+
     time_diag_innovation_t innovation{};
     time_diag_innovation(&innovation);
     diag.rms_minute_ns = innovation.rms_minute_ns;

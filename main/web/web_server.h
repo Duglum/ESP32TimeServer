@@ -124,6 +124,13 @@ struct web_diag_t
     float last_holdover_s;
     float last_holdover_error_ns; // served time - true time when the PPS came back
     bool last_holdover_stepped;   // more than 100 us off: the time was set instead of ramped
+    // PPS edges the clock discipline did not use, by reason (custom/pps_edge_gate.h)
+    uint32_t pps_edges_interval;  // not at a whole second after the last used edge
+    uint32_t pps_edges_phase;     // too far off the clock
+    uint32_t pps_edges_reacquire; // after a loss, before 3 consistent edges in a row
+    uint32_t pps_edges_no_gnss;   // GNSS time not valid (or not for long enough)
+    int64_t pps_last_unused_s;    // uptime of the last of them (-1 = none)
+    uint32_t pps_reacquired;      // times the PPS was followed again after a loss
     // RMS of the innovations (normal filter updates)
     float rms_minute_ns;
     uint32_t rms_minute_samples;

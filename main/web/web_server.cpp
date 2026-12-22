@@ -3113,6 +3113,13 @@ namespace
         cJSON_AddNumberToObject(root, "last_holdover_s", d->last_holdover_s);
         cJSON_AddNumberToObject(root, "last_holdover_error_ns", d->last_holdover_error_ns);
         cJSON_AddBoolToObject(root, "last_holdover_stepped", d->last_holdover_stepped);
+        cJSON *edges = cJSON_AddObjectToObject(root, "pps_edges");
+        cJSON_AddNumberToObject(edges, "interval", d->pps_edges_interval);
+        cJSON_AddNumberToObject(edges, "phase", d->pps_edges_phase);
+        cJSON_AddNumberToObject(edges, "reacquire", d->pps_edges_reacquire);
+        cJSON_AddNumberToObject(edges, "no_gnss", d->pps_edges_no_gnss);
+        cJSON_AddNumberToObject(edges, "last_s", static_cast<double>(d->pps_last_unused_s));
+        cJSON_AddNumberToObject(edges, "reacquired", d->pps_reacquired);
         cJSON_AddNumberToObject(root, "rms_minute_ns", d->rms_minute_ns);
         cJSON_AddNumberToObject(root, "rms_minute_samples", d->rms_minute_samples);
         cJSON_AddNumberToObject(root, "rms_hour_ns", d->rms_hour_ns);

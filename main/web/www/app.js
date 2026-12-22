@@ -1408,6 +1408,13 @@
           Object.assign(ended, { e: (d.last_holdover_error_ns > 0 ? '+' : '') + num(d.last_holdover_error_ns, 1) })));
     }
     $('dg-holdover').textContent = holdover.length ? holdover.join('; ') : t('none since the start');
+    // PPS edges the clock discipline did not use (glitches, the first edges after a PPS or GNSS loss)
+    const edges = d.pps_edges || {};
+    const edgeTexts = [!(edges.last_s >= 0) ? t('every edge used since the start')
+      : t('not used: {i} at a wrong interval, {p} too far off the clock, {r} while the PPS was checked after a loss, {g} without GNSS time; the last one at uptime {t}',
+        { i: edges.interval, p: edges.phase, r: edges.reacquire, g: edges.no_gnss, t: duration(edges.last_s) })];
+    if (edges.reacquired > 0) edgeTexts.push(t('followed again after a loss: {n}', { n: edges.reacquired }));
+    $('dg-edges').textContent = edgeTexts.join('; ');
     $('dg-loopback').textContent = !d.loopback_active ? t('off')
       : t('pulses used {used}, missing {missing}, implausible {rejected}; software minus loopback {bias} ns',
         { used: d.loopback_used, missing: d.loopback_missing, rejected: d.loopback_rejected, bias: num(d.sw_bias_ns, 1) });
