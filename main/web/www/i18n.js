@@ -91,6 +91,50 @@
     'critical': 'kritisch',
     'antenna {antenna}, jamming {jamming}, AGC {agc} % ({count}), noise {n} per ms, CW jamming indicator {j} (MON-RF)':
       'Antenne {antenna}, Störungen: {jamming}, AGC {agc} % ({count}), Rauschen {n} pro ms, CW-Störindikator {j} (MON-RF)',
+    // ---- Satellites (sky chart) ----
+    'Satellites': 'Satelliten',
+    'Loading …': 'Lädt …',
+    'NESW': 'NOSW',
+    'Size of the marker: best C/N0 of the satellite': 'Größe des Zeichens: bester C/N0 des Satelliten',
+    'Table of the satellites': 'Tabelle der Satelliten',
+    'Satellite': 'Satellit',
+    'Elevation': 'Elevation',
+    'Elev.': 'Elev.',
+    'Azimuth': 'Azimut',
+    'Azim.': 'Azim.',
+    'Best C/N0 of the satellite': 'Bester C/N0 des Satelliten',
+    'dB-Hz': 'dB-Hz',
+    'Signals (C/N0 in dB-Hz)': 'Signale (C/N0 in dB-Hz)',
+    'In the fix': 'Im Fix',
+    'yes': 'ja',
+    'no': 'nein',
+    'From the GSV sentences of the receiver, updated every 10 s while this panel is open.':
+      'Aus den GSV-Sätzen des Empfängers, alle 10 s aktualisiert, solange dieser Bereich offen ist.',
+    'Position not known': 'Position nicht bekannt',
+    'Elevation {e}°, azimuth {a}°': 'Elevation {e}°, Azimut {a}°',
+    'No signal': 'Kein Signal',
+    'Used in the fix': 'Im Fix verwendet',
+    'Not used in the fix': 'Nicht im Fix verwendet',
+    'no signal': 'kein Signal',
+    'used in the fix': 'im Fix verwendet',
+    '{name} ({x}): {n} in view, {s} with a signal, {u} used': '{name} ({x}): {n} sichtbar, {s} mit Signal, {u} verwendet',
+    '{name} ({x}): {n} in view, {s} with a signal': '{name} ({x}): {n} sichtbar, {s} mit Signal',
+    'Sky chart: north at the top, the zenith in the centre, the horizon at the outer ring. {n} satellites; the table lists the same values. The arrow keys go from satellite to satellite.':
+      'Himmelskarte: Norden oben, der Zenit in der Mitte, der Horizont am äußeren Ring. {n} Satelliten; die Tabelle enthält dieselben Werte. Die Pfeiltasten gehen von Satellit zu Satellit.',
+    'The receiver reports no satellite in view. Check the antenna.': 'Der Empfänger meldet keinen sichtbaren Satelliten. Prüfen Sie die Antenne.',
+    '{n} satellites in view, {s} with a signal.': '{n} Satelliten sichtbar, {s} mit Signal.',
+    '{n} without a known position: only in the table.': '{n} ohne bekannte Position: nur in der Tabelle.',
+    'The receiver reports more than the device can list: some are missing.': 'Der Empfänger meldet mehr, als das Gerät auflisten kann: einige fehlen.',
+    'Last report of the receiver: {s} s ago.': 'Letzte Meldung des Empfängers: vor {s} s.',
+    'The receiver does not report which of them are used in the fix (no GSA sentences).':
+      'Der Empfänger meldet nicht, welche davon im Fix verwendet werden (keine GSA-Sätze).',
+    'Waiting for the satellite report of the receiver …': 'Warte auf die Satellitenmeldung des Empfängers …',
+    'The GSV sentences of the receiver arrive incomplete. Check the baud rate and the checksum errors in Diagnostics.':
+      'Die GSV-Sätze des Empfängers kommen unvollständig an. Prüfen Sie die Baudrate und die Prüfsummenfehler unter Diagnose.',
+    'No GSV sentences arrive from the receiver. The satellites are only shown if GSV output is enabled in the receiver (the GNSS console of GNSS and PPS can send its command); this device does not change the receiver settings for it.':
+      'Vom Empfänger kommen keine GSV-Sätze. Die Satelliten werden nur angezeigt, wenn die GSV-Ausgabe im Empfänger eingeschaltet ist (die GNSS-Konsole unter GNSS und PPS kann den Befehl dafür senden); dieses Gerät ändert dafür keine Einstellungen des Empfängers.',
+    '(below: the last known view, {s} s old)': '(unten: der letzte bekannte Stand, {s} s alt)',
+
     // ---- Diagnostics panel ----
     'Diagnostics': 'Diagnose',
     'Measured by the device itself, without a reference clock. Updated every 10 s while this panel is open.':

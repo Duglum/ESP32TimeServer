@@ -386,3 +386,61 @@ table.data button { padding: .15rem .55rem; font-size: .78rem; }
   .radius-test-row, .totp-enroll, #login-methods .grid.three { grid-template-columns: 1fr; }
   .hdr-user { display: none; }
 }
+
+/* Satellites panel: sky chart (markers by constellation: colour, shape and the letter of the label) and table. The first
+   four colours can be told apart by every pair also with a colour vision deficiency; the others lean on the shape */
+:root { --sky-g: #257de0; --sky-r: #b3237f; --sky-e: #00b894; --sky-c: #f47230; --sky-j: #008a17; --sky-i: #b07a00; --sky-s: #64748b; }
+:root[data-theme="dark"] { --sky-g: #338ced; --sky-r: #c94fb8; --sky-e: #00a888; --sky-c: #e76624; --sky-j: #0aac23; --sky-i: #d28e05; --sky-s: #8b9bb0; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --sky-g: #338ced; --sky-r: #c94fb8; --sky-e: #00a888; --sky-c: #e76624; --sky-j: #0aac23; --sky-i: #d28e05; --sky-s: #8b9bb0; }
+}
+.sky-view { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem 2rem; margin-top: .75rem; align-items: start; }
+.sky-view.stale { opacity: .5; }
+.sky-left { min-width: 0; }
+.sky-chart-wrap { position: relative; }
+#sky-chart { text-align: center; }
+#sky-chart svg { display: block; margin: 0 auto; max-width: 100%; touch-action: manipulation; }
+.sky-ring, .sky-axis { fill: none; stroke: var(--muted); stroke-opacity: .45; stroke-width: 1; }
+.sky-ring:first-child { stroke-opacity: 1; }
+.sky-axis { stroke-dasharray: 2 4; }
+.sky-scale, .sky-compass, .sky-label { text-anchor: middle; paint-order: stroke; stroke: var(--card); stroke-width: 3px; stroke-linejoin: round; }
+.sky-scale { fill: var(--muted); font-size: 10px; }
+.sky-compass { fill: var(--text); font-size: 13px; font-weight: 600; }
+.sky-label { fill: var(--text); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.sky-lead { stroke: var(--muted); stroke-width: 1; }
+.sky-marker { stroke: var(--card); stroke-width: 1.5; }
+.sky-G { --sky: var(--sky-g); } .sky-R { --sky: var(--sky-r); } .sky-E { --sky: var(--sky-e); } .sky-C { --sky: var(--sky-c); }
+.sky-J { --sky: var(--sky-j); } .sky-I { --sky: var(--sky-i); } .sky-S { --sky: var(--sky-s); } .sky-sample { --sky: var(--muted); }
+.sky-marker { fill: var(--sky); }
+.sky-marker.sky-used { stroke: var(--text); }
+.sky-marker.sky-none { fill: var(--card); stroke: var(--sky); }
+.sky-satellite { outline: none; cursor: default; }
+.sky-satellite.selected .sky-marker { stroke: var(--text); stroke-width: 2.5; }
+.sky-satellite.selected .sky-label { text-decoration: underline; }
+.sky-tip { position: absolute; z-index: 2; max-width: 16rem; padding: .4rem .6rem; border: 1px solid var(--border); border-radius: 8px; background: var(--card); box-shadow: var(--shadow); font-size: .8rem; line-height: 1.35; pointer-events: none; }
+.sky-legend { list-style: none; display: flex; flex-wrap: wrap; gap: .2rem 1rem; margin: .5rem 0 0; padding: 0; font-size: .82rem; }
+.sky-legend li { display: inline-flex; align-items: center; gap: .35rem; }
+.sky-legend svg { flex: none; }
+.sky-scale-title { margin: .75rem 0 0; color: var(--muted); font-size: .82rem; }
+#sky-scale { margin-top: .1rem; }
+.sky-table-wrap { overflow: auto; max-height: 44rem; min-width: 0; }
+.sky-table-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#sky-table { width: 100%; font-variant-numeric: tabular-nums; }
+#sky-table thead th { position: sticky; top: 0; background: var(--card); }
+#sky-table th button { font-size: inherit; font-weight: 600; padding: .15rem 0; }
+#sky-table th[aria-sort="ascending"] button::after { content: " \25B2"; font-size: .7em; }
+#sky-table th[aria-sort="descending"] button::after { content: " \25BC"; font-size: .7em; }
+#sky-table .num { text-align: right; }
+#sky-table td svg { vertical-align: -2px; margin-right: .3rem; }
+#sky-table tbody tr.selected { background: var(--info-bg); }
+#sky-table .sky-signals { white-space: normal; }
+.sky-system { color: var(--muted); }
+@media (max-width: 1000px) {
+  .sky-view { grid-template-columns: minmax(0, 1fr); }
+  .sky-table-wrap { max-height: none; }
+}
+@media (max-width: 480px) {
+  #sky-table th, #sky-table td { padding-right: 8px; }
+  .sky-system { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } /* the legend names the letter */
+}
+@media (forced-colors: active) { .sky-marker { stroke: CanvasText; } }

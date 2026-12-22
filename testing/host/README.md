@@ -8,6 +8,7 @@ the few ESP-IDF and FreeRTOS functions they call (single-threaded, with a simula
 |---|---|---|
 | `gnss_test` | `main/custom/gnss_uart.cpp` (byte parser of the reader task), `gnss_nmea.cpp`, `gnss_ubx.cpp` | NMEA checksum and RMC fields (status, mode, build year, ranges), the reader with noise, cut sentences, flushes and UBX frames in between, GGA fix quality and minimum satellites, GSV groups, RMC phase after the PPS, NAV-PVT (fields, leap seconds, invalid reasons), TIM-TP and the qErr lookup by time of week, the commands MON-VER, SEC-UNIQID, MON-RF, CFG-VALGET and CFG-VALSET with answers, NAKs and time-outs |
 | `gnss_console_test` | `main/custom/gnss_console.cpp`, the recording of `gnss_uart.cpp`, `gnss_ubx_send_raw()` | GNSS console of the web page: text commands (checksum and CR LF each on or off, refusals), UBX commands in hex (with and without `B5 62`, length and checksum check, limits), the summaries of received UBX frames (ACK/NAK, MON-VER, hex cut within the buffer for every buffer size), periodic messages, the ring (overwriting, cut texts), the reader recording text lines, UBX frames and lines cut by frames, the raw UBX send |
+| `gnss_sky_test` | `main/custom/gnss_sky.cpp` (with `gnss_nmea.cpp`, `gnss_uart.cpp`, `core/json_writer.cpp`) | the sky view of the web page, through the UART reader: a second of 9 groups as the test board's receiver sends them (GPS and QZSS 1 / 8, BeiDou 1 / 3 / 5, Galileo 7 / 1; empty groups, one satellite without a position; the positions are invented) gives 27 satellites, each once with the C/N0 of all its signals, over 100 s and after every single sentence; missing and impossible values are unknown, never 0; sentences with a wrong checksum, cut, missing, doubled, in the wrong order, of another count, with too many or too few fields, too long: the group is not published, the last complete one stays; the number ranges of every constellation (SBAS, GLONASS 65+, QZSS 193+, extended Galileo and BeiDou, talker GN) and the signal names; 64 satellites in one group, more than 96 satellites, 24 groups or 6 signals; the longest JSON answer (15671 bytes) fits its buffer; used in the fix from GSA with and without system ID, a full list, an ambiguous number, no fix; the states (waiting, no GSV, incomplete, empty sky), the expiry after 10 s, a recording that ended, the wrap of the 32-bit clock; the satellite count and the RMC of `gnss_nmea.cpp` are the same with the view open and closed |
 | `ntp_cache_test` | `main/custom/ntp_cache.c` | interleaved T3 from the client record and the exchange map, spoofed and stale records, slot reuse, per-client rate limit (burst, sustained rate, own bucket for requests with the T2 cookie), IPv6 limit per /64 and per address, expiry |
 | `ptp_test` | `main/custom/ptp_l2_protocol.h`, `ptp_followers.h`, `ptp_message.h`, `ptp_l3_udp.h` | upstream's PTP parser and follower tests (release 4.0, adapted: the correctionField and flagField of a Delay_Req are accepted), the message builder (byte layout of Sync, Follow_Up, Delay_Resp and Announce, flags, timestamps, limits), Delay_Resp from a parsed Delay_Req, UDP/IPv4 and UDP/IPv6 encapsulation and decoding (checksums, group, ports, TTL, fragments, MACs, octets after the message), a deterministic fuzz of both decoders |
 | `mqtt_queue_test` | `main/custom/mqtt_report_queue.h` | upstream's test of the byte ring of the MQTT RAM queue (order, wrap marker, drop oldest, oversize, random against a model) plus the fork's `push_text()` (NUL-terminated records, mixed with drops); no fuzz target |
@@ -35,6 +36,7 @@ Fuzz targets (`-DHOST_FUZZ`, libFuzzer):
 
 - `gnss_fuzz`: the input is a byte stream from the receiver (a byte 0xFE starts a new flush generation) and the answer of the receiver to the commands. Checks the sanitizers and that a valid RMC has plausible fields and the version and ID texts stay within their buffers.
 - `gnss_console_fuzz`: the input is a typed command and, after a zero byte, a byte stream from the receiver recorded by the reader. Text and UBX commands must build only printable bytes (and CR LF) within the buffer or name a reason, summaries and recorded entries must stay terminated within their buffers, sequence numbers must rise.
+- `gnss_sky_fuzz`: the input is a list of lines, handed over as GSV or GSA sentences whose checksum was right. Every satellite must have a known system, plausible numbers and appear once, and the JSON must fit and parse. `gnss_fuzz` runs the sky view on its byte stream as well.
 - `ntp_cache_fuzz`: a sequence of requests, stored exchanges, time steps, expiries and rate limit changes on 8 IPv4 and 8 IPv6 addresses (4 of them in one /64) and many others. Every interleaved T3 the cache hands out must have been stored for this address and this T2 (a model of the stored exchanges); a planted defect (exchange map lookup without the address) is found within two minutes.
 
 - `ptp_fuzz`: the input is a received Ethernet frame. The L2 parser and the UDP decoder must stay within it, and a Delay_Req they accept must give a Delay_Resp with its sequence, correctionField and port identity.
@@ -63,9 +65,13 @@ pointer); the tests built with TF-PSA-Crypto find its own header first.
 .\run_tests.ps1 -FuzzSeconds 180 -Only radius   # only the targets whose name contains "radius"
 ```
 
-`gnss_test.exe --seeds <folder>` writes seed inputs (valid sentences and frames) for the GNSS fuzzer; the script
+`gnss_test.exe --seeds <folder>` and `gnss_sky_test.exe --seeds <folder>` write seed inputs (valid sentences and frames) for their fuzzers; the script
 does this before fuzzing. A crash is saved as `build\crash-*` and can be replayed with
 `build\gnss_fuzz.exe build\crash-...`.
+
+## Results (2026-12-22, satellites panel)
+
+With CHANGELOG 4.168: all checks pass (gnss_sky_test 16272, new; gnss_test 108 and gnss_console_test 363 as before). Fuzzing for 60 s each without a finding: gnss_fuzz (716102 inputs), gnss_sky_fuzz (321595), gnss_console_fuzz (5252720).
 
 ## Results (2026-11-25, an item that cannot be added to a JSON tree is freed)
 

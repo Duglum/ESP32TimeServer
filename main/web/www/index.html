@@ -182,6 +182,35 @@
       </details>
     </section>
 
+    <section class="card">
+      <details class="panel" id="sky-panel">
+        <summary><h2>Satellites</h2><span class="panel-changed" hidden></span></summary>
+        <p class="hint first" id="sky-state"></p>
+        <div class="sky-view" id="sky-view" hidden>
+          <div class="sky-left">
+            <div class="sky-chart-wrap"><div id="sky-chart"></div><div id="sky-tip" class="sky-tip" aria-hidden="true" hidden></div></div>
+            <ul class="sky-legend" id="sky-legend"></ul>
+            <p class="sky-scale-title">Size of the marker: best C/N0 of the satellite</p>
+            <ul class="sky-legend" id="sky-scale"></ul>
+          </div>
+          <div class="sky-table-wrap" tabindex="0" role="region" aria-label="Table of the satellites">
+            <table class="data" id="sky-table">
+              <thead><tr>
+                <th aria-sort="ascending"><button type="button" class="link" data-sort="sat">Satellite</button></th>
+                <th class="num"><button type="button" class="link" data-sort="el" title="Elevation">Elev.</button></th>
+                <th class="num"><button type="button" class="link" data-sort="az" title="Azimuth">Azim.</button></th>
+                <th class="num"><button type="button" class="link" data-sort="cn0" title="Best C/N0 of the satellite">dB-Hz</button></th>
+                <th id="sky-used-head" hidden><button type="button" class="link" data-sort="used">In the fix</button></th>
+                <th class="sky-signals">Signals (C/N0 in dB-Hz)</th>
+              </tr></thead>
+              <tbody id="sky-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <p class="hint">From the GSV sentences of the receiver, updated every 10 s while this panel is open.</p>
+      </details>
+    </section>
+
     <form id="settings-form" novalidate>
       <p class="legend">Fields marked <span class="badge restart">restart</span> take effect after a restart: <em>Apply</em> restarts the device once with them. A <span class="def-sample">coloured border</span> marks a value that differs from the default.</p>
 

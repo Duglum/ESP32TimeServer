@@ -13,6 +13,7 @@ set(MAIN_SOURCES
         "custom/crash_dump.cpp"
         "custom/gnss_console.cpp"
         "custom/gnss_nmea.cpp"
+        "custom/gnss_sky.cpp"
         "custom/gnss_uart.cpp"
         "custom/gnss_ubx.cpp"
         "custom/ntp_auth.cpp"

@@ -32,7 +32,8 @@ bool gnss_nmea_parse_rmc(const char *sentence, nmea_rmc_time_t *time_data);
 // ---- Sentences of the GNSS receiver (NMEA protocol, and the NMEA output of a u-blox receiver) ----
 // The reader task of custom/gnss_uart hands every sentence over. RMC gives the time; GGA is optional: while GGA
 // sentences arrive, an RMC only counts if the latest GGA (at most 2 s old) reports a fix (quality 1 to 5), and GGA gives
-// the satellites in use. GSV gives the satellites in view when there is no GGA.
+// the satellites in use. GSV gives the satellites in view when there is no GGA. GSV and GSA also go to custom/gnss_sky
+// (the sky view of the web page).
 
 struct gnss_nmea_config_t
 {

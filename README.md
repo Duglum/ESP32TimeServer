@@ -24,7 +24,10 @@ Taken over from Rob's release v4.0 (adapted to this fork, everything set on the 
 - `tools/configTimeSettings.ps1`: sets up Windows Time as NTP or PTP client of the server.
 - ESP32-S31 build (experimental, not tested on hardware).
 
-Also new in this fork: RADIUS and TOTP logins of the website (see below).
+Also new in this fork:
+
+- RADIUS and TOTP logins of the website (see below).
+- *Satellites* panel of the website: a sky chart and a table of the satellites in view with their C/N0 per signal, from the GSV sentences of the receiver (every constellation, dual and triple band). GSV output has to be enabled in the receiver; the firmware changes no receiver setting for it. Whether a satellite is used in the fix is shown only if the receiver reports it (GSA sentences). The sentences are only recorded while the panel is open.
 
 Not taken over: the change of the internal time scale to TAI (this fork keeps UTC inside and adds TAI - UTC only for PTP).
 The fork's version name changed from "WebIf" to "WebUI".

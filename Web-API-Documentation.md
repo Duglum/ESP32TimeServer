@@ -50,6 +50,7 @@ Time limits: the web server has one task and 3 connections. It waits for a clien
 | `/api/state` | GET | cookie | Settings in use (`settings`), `defaults`, `saved`, allow-list, `status` (chip: `chip_model` (`ESP32-P4` or `ESP32-S31`), `chip_revision`, `gpio_max` (highest GPIO number: 54 or 61; the pin fields of the settings accept -1 or 0 to this value, ESP32-S31: GPIO 29 and 41 are refused), `ptp_loopback_supported`; network: link state, speed (10, 100 or, ESP32-S31, 1000), duplex and driver restarts in `link_up`, `link_speed_mbps`, `link_full_duplex`, `eth_recoveries`; MQTT: `mqtt_active`, `mqtt_connected`, `mqtt_broker`, `mqtt_port`, `mqtt_tls`, `mqtt_error` with `mqtt_error_age_s`, `mqtt_connected_s`, `mqtt_published`, `mqtt_publish_age_s`, `mqtt_tf_queue`; NTP: `ntp_auth_available`, `ntp_auth_keys_in_use`, `ntp_rate_limited` (requests dropped by the per-client rate limit since the start), `ntp_unsigned_refused` (unsigned requests dropped while `ntp_auth_required` is on, since the start); time, GNSS, PPS, ...), certificate fingerprint, `tls` (see *TLS certificate* below), `radius_status` (see *RADIUS* below), `session` (the login of this session: `user`, `radius`, `totp`), `totp` (`time_ok`: the clock is set from GNSS, TOTP codes can be checked; `max` 9; `tokens`: `[{"user", "created", "last_used", "recovery_left"}]`, unix times, 0 = unknown / never), CSRF token. Secrets (passwords, keys, the shared secrets of the RADIUS servers) are not sent back |
 | `/api/diag` | GET | cookie | Diagnostics: servo (with the last update: `edge_s` the PPS edge in Unix seconds, `measurement_ns` raw PTP - true time, `innovation_ns`; `clock_ppb` the crystal against the PPS from the PPS task, > 0 = fast; on the ESP32-P4 `ptp_regs` with the EMAC PTP registers read back: `addend`, `base_addend` before any frequency command, `expected_addend` of the current `cmd_ppb`, `sub_second_increment`, `timestamp_ctrl`, `clock_ctrl` = `HP_SYS_CLKRST.peri_clk_ctrl01`; missing until the PTP clock is ready), `pps_edges` (PPS edges the clock discipline did not use since the start, by reason: `interval` not at a whole second after the last used edge, `phase` too far off the clock, `reacquire` after a loss before 3 consistent edges in a row, `no_gnss` without valid GNSS time; `last_s` the uptime of the last one in seconds, -1 = none; `reacquired` how often the PPS was followed again after a loss; all 0 in normal operation), ADEV/TDEV, ISR histogram, NTP paths, basic mode TX delay, load shedding, receive rests of the NTP tasks under a flood (`receive_rests`) and of the Ethernet receive task (`eth_receive_rests`: rests of 1 ms after 10 ms of frames without a gap), RMC phase, UBX details, task stacks (`radius` once it was started), heap, `nvs` (entries of 32 bytes: `used`, `available` for new data, `total`, and `settings`, the entries of one stored settings set) |
 | `/api/ptp` | GET | cookie | PTP master: state per transport, counters since the start and the current followers. See *PTP* below |
+| `/api/sky` | GET | cookie | Satellites in view from the GSV sentences of the receiver, for the sky chart. See *Satellites* below |
 | `/api/coredump` | GET | cookie | Downloads the stored core dump (`404` if there is none) |
 | `/api/apply` | POST | cookie + CSRF | Applies settings now, without storing them. The body is a settings object with the field names of `settings` in `/api/state`; missing fields keep their current value. See the notes below the table. Errors: `400` invalid value, `409` while a network change waits for its confirmation |
 | `/api/network/confirm` | POST | cookie + CSRF | Confirms the pending network change (body `{}`). A new static address must be confirmed over that address (`409` otherwise) |
@@ -240,6 +241,33 @@ The *GNSS console* sub-panel of *GNSS and PPS* sends commands typed by the user 
 - `reset`: the number was from before a restart, so the list starts again.
 - `running`: the GNSS UART runs.
 - `ublox`: the protocol is U-Blox UBX.
+
+## Satellites (`/api/sky`)
+
+Read by the page every 10 s while the *Satellites* panel is open and its tab visible. The data come from the GSV sentences of the receiver, and GSA if it sends them, with the NMEA protocol as well as from the NMEA output of a u-blox receiver. Nothing is sent to the receiver. Each call keeps the recording of these sentences on for 15 s; without calls the device records nothing. So the first call answers `waiting`: ask again after 1.5 s.
+
+```json
+{"state": "ok", "age_ms": 420, "used_reported": false, "truncated": false,
+ "groups": [{"talker": "GP", "signal": "L1 C/A", "in_view": 9}, {"talker": "GQ", "signal": "L5-Q", "in_view": 0}],
+ "satellites": [{"sys": "G", "nr": 5, "el": 41, "az": 122, "cn0": [["L1 C/A", 39], ["L5-Q", 43]]},
+                {"sys": "E", "nr": 31, "cn0": [["E1", 30]]}]}
+```
+
+- `state`, always with status `200`; the other fields are only there with `ok`:
+  - `ok`: at least one complete group within the last 10 s. `satellites` can be empty (the receiver sees none).
+  - `waiting`: the recording has just begun (the first 2.5 s; up to 15 s while nothing complete has arrived), or the device started less than 15 s ago.
+  - `no_gsv`: no GSV sentence within the last 10 s. GSV output has to be enabled in the receiver.
+  - `incomplete`: GSV sentences arrive, but no complete group (lost or broken sentences).
+- `age_ms`: age of the newest complete group.
+- `groups`: the groups (talker and signal) with the number of satellites in view as the receiver says it. A group counts only when all its sentences arrived one after the other with a correct checksum; one that is no longer sent expires after 10 s.
+- `satellites`: each satellite once, by system and number.
+  - `sys`: the RINEX letter `G` GPS, `R` GLONASS, `E` Galileo, `C` BeiDou, `J` QZSS, `I` NavIC, `S` SBAS. `nr`: the number within the system (GLONASS: the slot, 1 for NMEA 65; SBAS: the PRN, 120 for NMEA 33; QZSS: 1 for NMEA 193). A satellite the receiver has not identified yet is left out.
+  - `el` (degrees, -90 to 90) and `az` (0 to 359 from north over east) are missing when the receiver does not know them.
+  - `cn0`: name of the signal and C/N0 in dB-Hz for each signal received; empty without a signal. The name is empty when the receiver sends no signal ID (before NMEA 4.10) and `?` for an unknown one.
+  - `used`: used in the fix, `true` or `false`, only where the receiver says it (GSA). It is missing without GSA, for a system without a GSA sentence, for the satellites not named by a full list (12, the receiver may have cut it), and when a GSA sentence from talker `GN` without a system ID leaves open which system a number belongs to.
+- `used_reported`: GSA sentences arrive.
+- `truncated`: the receiver reports more than there is room for (24 groups, 96 satellites, 6 signals per satellite).
+- The answer is at most 18 kB, usually 2 to 4 kB. `503` `{"error": "Out of memory"}` when the device has no memory for it.
 
 ## PTP (`/api/ptp`)
 

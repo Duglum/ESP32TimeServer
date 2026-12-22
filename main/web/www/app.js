@@ -189,6 +189,7 @@
     clearInterval(diagTimer);
     clearInterval(ptpTimer);
     clearInterval(consoleTimer);
+    stopSky();
     $('app').hidden = true;
     $('logout').hidden = true;
     $('hdr-user').hidden = true;
@@ -1649,6 +1650,412 @@
     diagTimer = setInterval(loadDiag, 10000);
   });
 
+  // ---- Satellites panel: sky chart and table, loaded only while the panel is open and the page is visible ----
+  // Constellations: RINEX letter (also in every label), name, shape of the marker; the colour is in app.css (.sky-X)
+  const SKY_SYSTEMS = {
+    G: ['GPS', 'circle'], R: ['GLONASS', 'square'], E: ['Galileo', 'triangle'], C: ['BeiDou', 'diamond'],
+    J: ['QZSS', 'pentagon'], I: ['NavIC', 'wedge'], S: ['SBAS', 'plus']
+  };
+  // Corner points of the shapes around 0,0; about the same area as the circle of radius 1
+  const SKY_SHAPES = {
+    square: [[-.89, -.89], [.89, -.89], [.89, .89], [-.89, .89]],
+    triangle: [[0, -1.45], [1.35, .9], [-1.35, .9]],
+    diamond: [[0, -1.3], [1.3, 0], [0, 1.3], [-1.3, 0]],
+    pentagon: [[0, -1.15], [1.09, -.36], [.68, .93], [-.68, .93], [-1.09, -.36]],
+    wedge: [[0, 1.45], [1.35, -.9], [-1.35, -.9]],
+    plus: [[-.45, -1.2], [.45, -1.2], [.45, -.45], [1.2, -.45], [1.2, .45], [.45, .45], [.45, 1.2], [-.45, 1.2], [-.45, .45], [-1.2, .45], [-1.2, -.45], [-.45, -.45]]
+  };
+  let skyTimer = 0;
+  let skyRun = 0;          // counts the openings: an answer of an earlier one is dropped
+  let skyData = null;      // the last answer with satellites
+  let skyPoints = [];      // satellites drawn in the chart
+  let skySelected = '';    // key of the satellite shown in the tooltip
+  let skySort = { by: 'sat', down: false };
+  const skyPlaces = {};    // place of each label in the last chart: it stays there if it can
+
+  function svgNode(name, attributes, text) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (const key of Object.keys(attributes || {})) node.setAttribute(key, attributes[key]);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function skyMarker(sys, x, y, r, className) {
+    const shape = SKY_SYSTEMS[sys][1];
+    const attributes = { class: 'sky-marker sky-' + sys + (className ? ' ' + className : '') };
+    if (shape === 'circle') return svgNode('circle', Object.assign(attributes, { cx: x.toFixed(1), cy: y.toFixed(1), r: r.toFixed(1) }));
+    attributes.points = SKY_SHAPES[shape].map((p) => (x + p[0] * r).toFixed(1) + ',' + (y + p[1] * r).toFixed(1)).join(' ');
+    return svgNode('polygon', attributes);
+  }
+  // Width of the chart (px): the texts keep their size, so on a phone there is less room between them
+  const skySize = () => Math.round(Math.max(260, Math.min(560, $('sky-chart').clientWidth)));
+  // C/N0 10 to 50 dB-Hz: radius 3.5 to 8 px, less on a phone; no signal: a small hollow marker
+  const skyRadius = (cn0) => (cn0 === null ? 4 : 3.5 + (Math.max(10, Math.min(50, cn0)) - 10) * 4.5 / 40) * Math.max(.7, Math.min(1, skySize() / 460));
+  const skyLabel = (s) => s.sys + s.nr;
+  const skyName = (s) => SKY_SYSTEMS[s.sys][0] + ' ' + s.nr;
+  const skySignals = (s) => s.signals.map((g) => (g[0] ? g[0] + ' ' : '') + g[1]).join(', ');
+  const skyMarkerClass = (s) => (s.cn0 === null ? 'sky-none' : '') + (s.used === true ? ' sky-used' : '');
+
+  function skyDetails(s) {
+    const lines = [
+      s.el === null || s.az === null ? t('Position not known') : t('Elevation {e}°, azimuth {a}°', { e: s.el, a: s.az }),
+      s.cn0 === null ? t('No signal') : skySignals(s) + ' dB-Hz'
+    ];
+    if (s.used !== null) lines.push(s.used ? t('Used in the fix') : t('Not used in the fix'));
+    return lines;
+  }
+
+  // Places the labels: each beside its marker where it covers no other label or marker, otherwise further away with a
+  // line to the marker. The most crowded satellites first; then those still covering something once more.
+  function skyPlaceLabels(points, size, blocked) {
+    const H = 13;
+    const placed = new Map();
+    const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    const crosses = (x1, y1, x2, y2, b) => { // the line, in steps of 4 px
+      const n = Math.ceil(Math.hypot(x2 - x1, y2 - y1) / 4);
+      for (let i = 1; i <= n; i++) {
+        const x = x1 + (x2 - x1) * i / n;
+        const y = y1 + (y2 - y1) * i / n;
+        if (x > b.x && x < b.x + b.w && y > b.y && y < b.y + b.h) return true;
+      }
+      return false;
+    };
+    const crowd = (p) => points.reduce((sum, q) => sum + (q !== p && Math.hypot(q.x - p.x, q.y - p.y) < 34 ? 1 : 0), 0);
+    const order = points.map((p) => ({ p: p, n: crowd(p) })).sort((a, b) => b.n - a.n).map((o) => o.p);
+    const place = (p) => {
+      const w = 7 * p.label.length + 3;
+      placed.delete(p);
+      const boxes = [...placed.values()];
+      const last = skyPlaces[p.label]; // where it was in the last chart: it stays there unless another place is better
+      let best = null;
+      const attempt = (k, step) => {
+        const angle = k * Math.PI / 8;
+        const dx = Math.sin(angle);
+        const dy = -Math.cos(angle);
+        const gap = p.r + 2 + step * 7;
+        // The box touches a circle of radius gap around the marker
+        const reach = Math.min(Math.abs(dx) > .01 ? w / 2 / Math.abs(dx) : 1e9, Math.abs(dy) > .01 ? H / 2 / Math.abs(dy) : 1e9);
+        const cx = p.x + dx * (gap + reach);
+        const cy = p.y + dy * (gap + reach);
+        const box = { x: cx - w / 2, y: cy - H / 2, w: w, h: H };
+        if (box.x < 0 || box.y < 0 || box.x + w > size || box.y + H > size) return;
+        const line = step > 0 ? { x1: p.x + dx * p.r, y1: p.y + dy * p.r, x2: p.x + dx * gap, y2: p.y + dy * gap } : null;
+        let cost = step * 3 + (k % 4 === 0 ? 0 : 1) - (last && last[0] === k && last[1] === step ? 5 : 0);
+        for (const b of boxes) {
+          if (hit(box, b.box)) cost += 100;
+          if (line && crosses(line.x1, line.y1, line.x2, line.y2, b.box)) cost += 60;
+          if (b.line && crosses(b.line.x1, b.line.y1, b.line.x2, b.line.y2, box)) cost += 60;
+        }
+        for (const q of points) {
+          if (q !== p && hit(box, { x: q.x - q.r - 1, y: q.y - q.r - 1, w: 2 * q.r + 2, h: 2 * q.r + 2 })) cost += 80;
+        }
+        for (const b of blocked) if (hit(box, b)) cost += 40;
+        if (best === null || cost < best.cost) best = { cost: cost, box: box, line: line, k: k, step: step };
+      };
+      if (last) attempt(last[0], last[1]);
+      for (let step = 0; step < 12 && (best === null || best.cost > step * 3); step++) {
+        for (const k of [2, 14, 6, 10, 0, 4, 8, 12, 1, 3, 5, 7, 9, 11, 13, 15]) attempt(k, step);
+      }
+      if (best !== null) placed.set(p, best);
+    };
+    order.forEach(place);
+    for (let pass = 0; pass < 3; pass++) {
+      const covering = order.filter((p) => placed.has(p) && placed.get(p).cost >= 40);
+      if (covering.length === 0) break;
+      for (const p of covering) {
+        // Its neighbours first: they may have more room than it has
+        const near = order.filter((q) => q !== p && Math.hypot(q.x - p.x, q.y - p.y) < 40);
+        near.forEach((q) => placed.delete(q));
+        delete skyPlaces[p.label];
+        place(p);
+        near.forEach((q) => { delete skyPlaces[q.label]; place(q); });
+      }
+    }
+    for (const [p, at] of placed) {
+      skyPlaces[p.label] = [at.k, at.step];
+      p.box = at.box;
+      p.line = at.line;
+    }
+  }
+
+  function renderSkyChart() {
+    const holder = $('sky-chart');
+    const size = skySize();
+    const c = size / 2;
+    const R = c - 20;
+    const compass = t('NESW'); // the first letters of the four directions
+    const svg = svgNode('svg', { width: size, height: size, viewBox: '0 0 ' + size + ' ' + size, role: 'group' });
+    for (const el of [0, 30, 60]) svg.appendChild(svgNode('circle', { class: 'sky-ring', cx: c, cy: c, r: (R * (90 - el) / 90).toFixed(1) }));
+    svg.appendChild(svgNode('path', { class: 'sky-axis', d: 'M' + c + ' ' + (c - R) + 'V' + (c + R) + 'M' + (c - R) + ' ' + c + 'H' + (c + R) }));
+
+    skyPoints = skyData.satellites.filter((s) => s.el !== null && s.el >= 0 && s.az !== null).map((s) => {
+      const d = R * (90 - s.el) / 90;
+      const a = s.az * Math.PI / 180;
+      return { s: s, key: skyLabel(s), label: skyLabel(s), x: c + d * Math.sin(a), y: c - d * Math.cos(a), r: skyRadius(s.cn0) };
+    });
+    // The elevation of the rings on the diagonal with the most room
+    const spot = (el, az) => ({ x: c + R * (90 - el) / 90 * Math.sin(az * Math.PI / 180), y: c - R * (90 - el) / 90 * Math.cos(az * Math.PI / 180) });
+    const blocked = [];
+    for (const el of [0, 30, 60]) {
+      let best = null;
+      for (const az of [45, 135, 225, 315, 22, 68, 112, 158, 202, 248, 292, 338]) {
+        const p = spot(el, az);
+        const room = Math.min(...skyPoints.map((q) => Math.hypot(q.x - p.x, q.y - p.y)), 40);
+        if (best === null || room > best.room) best = { p: p, room: room };
+      }
+      const w = el === 0 ? 18 : 24;
+      blocked.push({ x: best.p.x - w / 2, y: best.p.y - 7, w: w, h: 14 });
+      svg.appendChild(svgNode('text', { class: 'sky-scale', x: best.p.x.toFixed(1), y: (best.p.y + 4).toFixed(1) }, el + '°'));
+    }
+    [[c, 14], [size - 9, c + 5], [c, size - 5], [9, c + 5]].forEach((p, i) => {
+      svg.appendChild(svgNode('text', { class: 'sky-compass', x: p[0], y: p[1] }, compass[i]));
+      blocked.push({ x: p[0] - 7, y: p[1] - 12, w: 14, h: 15 });
+    });
+
+    skyPlaceLabels(skyPoints, size, blocked);
+    for (const p of skyPoints) if (p.line) {
+      svg.appendChild(svgNode('line', { class: 'sky-lead', x1: p.line.x1.toFixed(1), y1: p.line.y1.toFixed(1), x2: p.line.x2.toFixed(1), y2: p.line.y2.toFixed(1) }));
+    }
+    // Large markers first, so that a small one on the same place stays visible. One tab stop for the chart; the arrow
+    // keys go from satellite to satellite
+    skyPoints.sort((p, q) => q.r - p.r);
+    const focusable = skyPoints.some((p) => p.key === skySelected) ? skySelected : '';
+    const byKey = skyPoints.slice().sort((p, q) => p.s.order - q.s.order);
+    skyPoints.forEach((p) => {
+      const stop = focusable ? p.key === focusable : p === byKey[0];
+      p.node = svgNode('g', { class: 'sky-satellite', role: 'img', tabindex: stop ? '0' : '-1', 'aria-label': [skyName(p.s)].concat(skyDetails(p.s)).join(', ') });
+      p.node.appendChild(skyMarker(p.s.sys, p.x, p.y, p.r, skyMarkerClass(p.s)));
+      if (p.box) p.node.appendChild(svgNode('text', { class: 'sky-label', x: (p.box.x + p.box.w / 2).toFixed(1), y: (p.box.y + 10.5).toFixed(1) }, p.label));
+      p.node.addEventListener('focus', () => skySelect(p.key));
+      p.node.addEventListener('blur', () => skySelect(''));
+      svg.appendChild(p.node);
+    });
+    svg.setAttribute('aria-label', t('Sky chart: north at the top, the zenith in the centre, the horizon at the outer ring. {n} satellites; the table lists the same values. The arrow keys go from satellite to satellite.', { n: skyPoints.length }));
+    const focused = holder.contains(document.activeElement);
+    const nearest = (e) => {
+      const rect = svg.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      let best = null;
+      for (const p of skyPoints) {
+        const inLabel = p.box && x >= p.box.x - 2 && x <= p.box.x + p.box.w + 2 && y >= p.box.y - 2 && y <= p.box.y + p.box.h + 2;
+        const d = inLabel ? 0 : Math.hypot(p.x - x, p.y - y) - p.r;
+        if (d < 14 && (best === null || d < best.d)) best = { d: d, key: p.key };
+      }
+      return best ? best.key : '';
+    };
+    svg.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') skySelect(nearest(e)); });
+    svg.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') skySelect(''); });
+    svg.addEventListener('click', (e) => skySelect(nearest(e))); // a tap; beside a satellite: closed
+    svg.addEventListener('keydown', (e) => {
+      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+      if (e.key === 'Escape') skySelect('');
+      if (!step || byKey.length === 0) return;
+      e.preventDefault();
+      const at = byKey.findIndex((p) => p.node === document.activeElement);
+      byKey.forEach((p) => p.node.setAttribute('tabindex', '-1'));
+      const next = byKey[(at + step + byKey.length) % byKey.length];
+      next.node.setAttribute('tabindex', '0');
+      next.node.focus();
+    });
+    const selected = skyPoints.find((p) => p.key === skySelected); // before the old chart goes: its blur clears it
+    holder.replaceChildren(svg);
+    if (focused && selected) selected.node.focus();
+    else skySelect(selected ? selected.key : '');
+  }
+
+  // Tooltip of a satellite in the chart, and its row in the table
+  function skySelect(key) {
+    skySelected = key;
+    const tip = $('sky-tip');
+    const point = skyPoints.find((p) => p.key === key);
+    for (const p of skyPoints) p.node.classList.toggle('selected', p === point);
+    for (const row of $('sky-rows').rows) row.classList.toggle('selected', row.dataset.key === key);
+    tip.hidden = !point;
+    if (!point) return;
+    const name = document.createElement('strong');
+    name.textContent = skyName(point.s);
+    tip.replaceChildren(name, ...skyDetails(point.s).map((text) => {
+      const line = document.createElement('div');
+      line.textContent = text;
+      return line;
+    }));
+    const wrap = $('sky-chart').getBoundingClientRect();
+    const svg = $('sky-chart').firstChild.getBoundingClientRect();
+    const left = svg.left - wrap.left + point.x - tip.offsetWidth / 2;
+    const above = point.y - point.r - tip.offsetHeight - 16;
+    tip.style.left = Math.max(0, Math.min(wrap.width - tip.offsetWidth, left)) + 'px';
+    tip.style.top = (above >= 0 ? above : point.y + point.r + 16) + 'px';
+  }
+
+  function renderSkyLegend() {
+    const list = $('sky-legend');
+    list.replaceChildren();
+    const item = (icon, text) => {
+      const li = document.createElement('li');
+      const svg = svgNode('svg', { width: 20, height: 20, viewBox: '0 0 20 20', 'aria-hidden': 'true' });
+      svg.appendChild(icon);
+      const span = document.createElement('span');
+      span.textContent = text;
+      li.append(svg, span);
+      list.appendChild(li);
+    };
+    for (const sys of Object.keys(SKY_SYSTEMS)) {
+      const all = skyData.satellites.filter((s) => s.sys === sys);
+      if (all.length === 0) continue;
+      const values = { x: sys, name: SKY_SYSTEMS[sys][0], n: all.length, s: all.filter((s) => s.cn0 !== null).length, u: all.filter((s) => s.used).length };
+      item(skyMarker(sys, 10, 10, 6), all.some((s) => s.used !== null)
+        ? t('{name} ({x}): {n} in view, {s} with a signal, {u} used', values) : t('{name} ({x}): {n} in view, {s} with a signal', values));
+    }
+    const scale = $('sky-scale');
+    scale.replaceChildren();
+    const sample = (cn0, className, text) => {
+      const li = document.createElement('li');
+      const svg = svgNode('svg', { width: 20, height: 20, viewBox: '0 0 20 20', 'aria-hidden': 'true' });
+      svg.appendChild(svgNode('circle', { class: 'sky-marker sky-sample ' + className, cx: 10, cy: 10, r: skyRadius(cn0) }));
+      li.append(svg, document.createTextNode(text));
+      scale.appendChild(li);
+    };
+    sample(20, '', '20');
+    sample(35, '', '35');
+    sample(50, '', '50 dB-Hz');
+    sample(null, 'sky-none', t('no signal'));
+    if (skyData.used_reported) sample(35, 'sky-used', t('used in the fix'));
+  }
+
+  function renderSkyTable() {
+    const by = skySort.by;
+    const value = (s) => (by === 'sat' ? s.order : s[by] === null ? null : Number(s[by]));
+    const rows = skyData.satellites.slice().sort((a, b) => {
+      const x = value(a);
+      const y = value(b);
+      if (x === null || y === null) return (x === null) - (y === null) || a.order - b.order; // unknown values at the end
+      return (skySort.down ? y - x : x - y) || a.order - b.order;
+    });
+    for (const button of document.querySelectorAll('#sky-table th button')) {
+      const active = button.dataset.sort === by;
+      button.closest('th').setAttribute('aria-sort', !active ? 'none' : skySort.down ? 'descending' : 'ascending');
+    }
+    $('sky-used-head').hidden = !skyData.used_reported;
+    const cell = (row, text, className) => {
+      const td = document.createElement('td');
+      if (className) td.className = className;
+      td.textContent = text;
+      row.appendChild(td);
+      return td;
+    };
+    const fragment = document.createDocumentFragment();
+    for (const s of rows) {
+      const row = document.createElement('tr');
+      row.dataset.key = skyLabel(s);
+      const name = cell(row, '');
+      const svg = svgNode('svg', { width: 14, height: 14, viewBox: '0 0 14 14', 'aria-hidden': 'true' });
+      svg.appendChild(skyMarker(s.sys, 7, 7, 4.5, skyMarkerClass(s)));
+      const strong = document.createElement('strong');
+      strong.textContent = skyLabel(s);
+      const system = document.createElement('span');
+      system.className = 'sky-system';
+      system.textContent = SKY_SYSTEMS[s.sys][0];
+      name.append(svg, strong, ' ', system);
+      const none = '–';
+      cell(row, s.el === null ? none : s.el + '°', 'num');
+      cell(row, s.az === null ? none : s.az + '°', 'num');
+      cell(row, s.cn0 === null ? none : String(s.cn0), 'num');
+      if (skyData.used_reported) cell(row, s.used === null ? none : s.used ? t('yes') : t('no'));
+      cell(row, s.cn0 === null ? none : skySignals(s), 'sky-signals');
+      fragment.appendChild(row);
+    }
+    $('sky-rows').replaceChildren(fragment);
+  }
+
+  function renderSky(r) {
+    const d = r.status === 200 ? r.data : null;
+    const ok = d !== null && d.state === 'ok';
+    if (ok) {
+      const satellites = (d.satellites || []).filter((s) => own(SKY_SYSTEMS, s.sys)).map((s, i) => {
+        const signals = s.cn0 || [];
+        return {
+          sys: s.sys, nr: s.nr, order: i, el: s.el === undefined ? null : s.el, az: s.az === undefined ? null : s.az,
+          used: s.used === undefined ? null : s.used, signals: signals, cn0: signals.length ? Math.max(...signals.map((g) => g[1])) : null
+        };
+      });
+      skyData = { satellites: satellites, used_reported: !!d.used_reported, at: Date.now() - d.age_ms };
+    }
+    const shown = skyData !== null && skyData.satellites.length > 0;
+    let text;
+    let kind = '';
+    if (ok) {
+      const list = skyData.satellites;
+      text = list.length === 0 ? t('The receiver reports no satellite in view. Check the antenna.')
+        : t('{n} satellites in view, {s} with a signal.', { n: list.length, s: list.filter((s) => s.cn0 !== null).length });
+      const unknown = list.filter((s) => s.el === null || s.az === null).length;
+      if (unknown > 0) text += ' ' + t('{n} without a known position: only in the table.', { n: unknown });
+      if (d.truncated) text += ' ' + t('The receiver reports more than the device can list: some are missing.');
+      if (d.age_ms > 3000) text += ' ' + t('Last report of the receiver: {s} s ago.', { s: Math.round(d.age_ms / 1000) });
+      if (list.length > 0 && !skyData.used_reported) text += ' ' + t('The receiver does not report which of them are used in the fix (no GSA sentences).');
+    } else {
+      if (d === null) text = ts(r.data.error) || t('Request failed ({status})', { status: r.status });
+      else if (d.state === 'waiting') text = t('Waiting for the satellite report of the receiver …');
+      else if (d.state === 'incomplete') text = t('The GSV sentences of the receiver arrive incomplete. Check the baud rate and the checksum errors in Diagnostics.');
+      else text = t('No GSV sentences arrive from the receiver. The satellites are only shown if GSV output is enabled in the receiver (the GNSS console of GNSS and PPS can send its command); this device does not change the receiver settings for it.');
+      if (d === null || d.state === 'incomplete') kind = 'bad';
+      if (shown) text += ' ' + t('(below: the last known view, {s} s old)', { s: Math.round((Date.now() - skyData.at) / 1000) });
+    }
+    $('sky-state').setAttribute('aria-live', ok ? 'off' : 'polite'); // not read out again with every update
+    $('sky-state').textContent = text;
+    $('sky-state').className = 'hint first' + (kind ? ' ' + kind : '');
+    $('sky-view').hidden = !shown;
+    $('sky-view').classList.toggle('stale', !ok);
+    if (!ok || !shown) return;
+    renderSkyTable();
+    renderSkyLegend();
+    renderSkyChart();
+  }
+
+  const skyWanted = () => !!state && $('sky-panel').open && !document.hidden;
+  function stopSky() {
+    clearTimeout(skyTimer);
+    skyRun++;
+  }
+  async function loadSky() {
+    stopSky();
+    if (!skyWanted()) return;
+    const run = skyRun;
+    const r = await api('/api/sky');
+    if (run !== skyRun || !state) return;
+    renderSky(r);
+    // The device starts to record with the first request: it answers "waiting" for the first seconds
+    skyTimer = setTimeout(loadSky, r.status === 200 && r.data.state === 'waiting' ? 1500 : 10000);
+  }
+
+  $('sky-panel').addEventListener('toggle', () => {
+    if ($('sky-panel').open && !skyData) $('sky-state').textContent = t('Loading …');
+    loadSky();
+  });
+  document.addEventListener('visibilitychange', loadSky);
+  if (window.ResizeObserver) {
+    let width = 0;
+    new ResizeObserver(() => {
+      const now = $('sky-chart').clientWidth;
+      if (now === width || now === 0) return;
+      width = now;
+      if (!skyData || skyData.satellites.length === 0) return;
+      renderSkyLegend();
+      renderSkyChart();
+    }).observe($('sky-chart'));
+  }
+  $('sky-table').addEventListener('click', (e) => {
+    const button = e.target.closest('th button');
+    if (button) {
+      const by = button.dataset.sort;
+      // The first click: the satellites in order, everything else from the largest value
+      skySort = { by: by, down: skySort.by === by ? !skySort.down : by !== 'sat' };
+      renderSkyTable();
+      return;
+    }
+    const row = e.target.closest('tbody tr');
+    if (row) skySelect(row.dataset.key === skySelected ? '' : row.dataset.key);
+  });
+
   // ---- GNSS console (sub-panel of GNSS and PPS) ----
   // While it is open (and its panel) the page asks for new lines every second; the device records them only then
   const CONSOLE_KEEP = 500;  // lines kept on the page
@@ -1811,6 +2218,7 @@
   function startRefresh() {
     clearInterval(refreshTimer);
     refreshTimer = setInterval(() => { if (state) loadState(false); }, 10000);
+    loadSky(); // goes on after a new login or a refused upload while its panel is open
   }
 
   function stopAfterRestart(text) {
@@ -1818,6 +2226,7 @@
     clearInterval(countdownTimer);
     clearInterval(diagTimer);
     clearInterval(ptpTimer);
+    stopSky();
     show(text, 'warn');
   }
 
@@ -2366,6 +2775,7 @@
     clearInterval(refreshTimer); // the server answers nothing else during the upload
     clearInterval(diagTimer);
     clearInterval(ptpTimer);
+    stopSky();
     setBusy(true);
     $('ote-file').disabled = true;
     const progress = $('ote-progress');

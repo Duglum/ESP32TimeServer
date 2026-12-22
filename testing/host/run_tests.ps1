@@ -62,9 +62,15 @@ $fuzz = @('-fsanitize-coverage=inline-8bit-counters,pc-table,trace-cmp', '-DHOST
 # name = test program, sources (C files are compiled as C11)
 $targets = [ordered]@{
     gnss_test      = @("$here\stubs\host_stubs.c", "$here\gnss_uart_hooks.cpp", "$here\gnss_test.cpp",
-        "$main\custom\gnss_nmea.cpp", "$main\custom\gnss_ubx.cpp", "$main\custom\gnss_console.cpp")
+        "$main\custom\gnss_nmea.cpp", "$main\custom\gnss_ubx.cpp", "$main\custom\gnss_console.cpp", "$main\custom\gnss_sky.cpp",
+        "$main\core\json_writer.cpp")
+    # The sky view of the web page: GSV and GSA sentences through the reader, the groups, the merged satellites, the JSON
+    gnss_sky_test  = @("$here\stubs\host_stubs.c", "$here\gnss_uart_hooks.cpp", "$here\gnss_sky_test.cpp",
+        "$main\custom\gnss_nmea.cpp", "$main\custom\gnss_ubx.cpp", "$main\custom\gnss_console.cpp", "$main\custom\gnss_sky.cpp",
+        "$main\core\json_writer.cpp", "$cjson\cJSON.c")
     gnss_console_test = @("$here\stubs\host_stubs.c", "$here\gnss_uart_hooks.cpp", "$here\gnss_console_test.cpp",
-        "$main\custom\gnss_nmea.cpp", "$main\custom\gnss_ubx.cpp", "$main\custom\gnss_console.cpp")
+        "$main\custom\gnss_nmea.cpp", "$main\custom\gnss_ubx.cpp", "$main\custom\gnss_console.cpp", "$main\custom\gnss_sky.cpp",
+        "$main\core\json_writer.cpp")
     ntp_cache_test = @("$here\stubs\host_stubs.c", "$main\custom\ntp_cache.c", "$here\ntp_cache_test.cpp")
     ptp_test       = @("$here\ptp_test.cpp")
     ptp_selection_test = @("$here\ptp_selection_test.cpp")
@@ -156,7 +162,7 @@ if ($FuzzSeconds -gt 0) {
         $exe = Build-Target $fuzzer $targets[$name] (Join-Path $build $fuzzer) $flags $libs
         $corpus = Join-Path $build "corpus_$fuzzer"
         New-Item -ItemType Directory -Force $corpus | Out-Null
-        if ($name -eq 'gnss_test') { & (Join-Path $build 'gnss_test.exe') --seeds $corpus }
+        if ($name -in 'gnss_test', 'gnss_sky_test') { & (Join-Path $build "$name.exe") --seeds $corpus }
         $corpora = @($corpus)
         $seeds = Join-Path $here "seeds\$fuzzer"
         if (Test-Path $seeds) { $corpora += $seeds }

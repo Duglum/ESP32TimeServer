@@ -5,6 +5,7 @@
 //
 
 #include "gnss_nmea.h"
+#include "gnss_sky.h"
 #include "gnss_uart.h"
 #include "app_metadata.h"
 
@@ -464,7 +465,12 @@ bool gnss_nmea_process_sentence(const char *sentence, uint32_t generation)
     else if (sentence_is(sentence, "GGA"))
         process_gga(sentence, now_us);
     else if (sentence_is(sentence, "GSV"))
+    {
         process_gsv(sentence, now_us);
+        gnss_sky_note(sentence, true, static_cast<uint32_t>(now_us / 1000));
+    }
+    else if (sentence_is(sentence, "GSA"))
+        gnss_sky_note(sentence, false, static_cast<uint32_t>(now_us / 1000));
     return true;
 }
 

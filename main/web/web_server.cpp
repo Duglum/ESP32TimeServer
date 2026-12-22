@@ -17,6 +17,7 @@
 #include "core/json_tree.h"
 #include "custom/app_metadata.h"
 #include "custom/crash_dump.h"
+#include "custom/gnss_sky.h"
 #include "custom/gnss_uart.h"
 #include "custom/gnss_ubx.h"
 #include "sys/big_alloc.h"
@@ -3412,6 +3413,41 @@ namespace
         return send_json(req, "200 OK", root);
     }
 
+    // Sky view panel: satellites in view with position, C/N0 per signal and, if the receiver reports it, whether they
+    // are used in the fix. The GNSS reader task only copies the GSV and GSA sentences while this is asked for
+    // (custom/gnss_sky.h); the parsing and the text are made here. Nothing is sent to the receiver.
+    esp_err_t handle_sky(httpd_req_t *req)
+    {
+        char token[WEB_SESSION_TOKEN_HEX_LEN + 1];
+        if (check_session(req, false, token) != gate_t::passed)
+            return ESP_OK;
+        const auto now_ms = []() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); };
+        struct buffers_t // about 33 kB while the answer is made
+        {
+            gnss_sky_sentence_t sentences[GNSS_SKY_SENTENCES];
+            gnss_sky_t sky;
+            char text[GNSS_SKY_JSON_SIZE];
+        };
+        buffers_t *b = gnss_sky_open(now_ms()) ? static_cast<buffers_t *>(malloc(sizeof(buffers_t))) : nullptr;
+        if (b == nullptr)
+            return send_out_of_memory(req);
+        const size_t count = gnss_sky_copy(b->sentences, GNSS_SKY_SENTENCES);
+        const uint32_t built_ms = now_ms(); // after the copy: no sentence is newer
+        esp_err_t err = ESP_OK;
+        if (!gnss_sky_build(b->sentences, count, built_ms, &b->sky))
+            err = send_out_of_memory(req);
+        else
+        {
+            gnss_sky_judge(built_ms, &b->sky);
+            if (gnss_sky_json(b->sky, b->text, sizeof(b->text)))
+                err = send_text(req, "200 OK", b->text);
+            else
+                err = send_error(req, "500 Internal Server Error", "The answer is too long");
+        }
+        free(b);
+        return err;
+    }
+
     esp_err_t handle_info(httpd_req_t *req)
     {
         char hostname[WEB_HOSTNAME_MAX_LEN + 1];
@@ -4176,6 +4212,7 @@ namespace
             {"/api/info", HTTP_GET, handle_info},
             {"/api/diag", HTTP_GET, handle_diag},
             {"/api/ptp", HTTP_GET, handle_ptp},
+            {"/api/sky", HTTP_GET, handle_sky},
             {"/api/coredump", HTTP_GET, handle_coredump},
             {"/api/coredump/erase", HTTP_POST, handle_coredump_erase},
             {"/api/gnss/command", HTTP_POST, handle_gnss_command},
@@ -4250,7 +4287,7 @@ namespace
         config.backlog_conn = 3;
         config.recv_wait_timeout = IO_TIMEOUT_S;
         config.send_wait_timeout = IO_TIMEOUT_S;
-        config.max_uri_handlers = 34; // 33 routes in use
+        config.max_uri_handlers = 35; // 34 routes in use
         config.max_resp_headers = 12;
         config.open_fn = transport_open;
         config.uri_match_fn = nullptr; // exact match

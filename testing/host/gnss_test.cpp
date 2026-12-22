@@ -4,6 +4,7 @@
 // Built twice by run_tests.ps1: as a test program (main) and, with HOST_FUZZ, as a libFuzzer target.
 
 #include "gnss_nmea.h"
+#include "gnss_sky.h"
 #include "gnss_uart.h"
 #include "gnss_ubx.h"
 #include "host_hooks.h"
@@ -480,6 +481,7 @@ void write_seeds(const char *directory)
         nmea(RMC_VALID),
         nmea("GNGGA,123519.00,4807.03800,N,01131.00000,E,1,12,0.9,545.4,M,46.9,M,,") + nmea(RMC_VALID),
         gsv("GP", 2, 1, 6, "1") + gsv("GP", 2, 2, 6, "1"),
+        nmea("GPGSV,1,1,02,05,45,120,38,33,30,180,,1") + nmea("GNGSA,A,3,05,33,,,,,,,,,,,1.5,0.9,1.2,1"),
     };
     const bytes_t frames[] = {ubx(0x01, 0x07, pvt), ubx(0x0D, 0x01, tp), ubx(0x01, 0x21, bytes_t(20, 0x04))};
     std::vector<bytes_t> seeds;
@@ -537,6 +539,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (size < 2)
         return 0;
     const size_t split = std::min<size_t>(size, data[0] * 4u);
+    (void)gnss_sky_open(static_cast<uint32_t>(host_now_us / 1000)); // the sky view of the web page is open
     // Stream: a byte 0xFE starts a new flush generation (as gnss_uart_flush())
     size_t begin = 1;
     for (size_t i = 1; i < split; ++i)
@@ -563,6 +566,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     (void)gnss_ubx_qerr_for_edge(1793188801, &qerr);
     gnss_nmea_status_t nmea_status{};
     gnss_nmea_get_status(&nmea_status);
+    static gnss_sky_sentence_t sentences[GNSS_SKY_SENTENCES];
+    static gnss_sky_t sky;
+    static char sky_text[GNSS_SKY_JSON_SIZE];
+    const uint32_t now_ms = static_cast<uint32_t>(host_now_us / 1000);
+    if (!gnss_sky_build(sentences, gnss_sky_copy(sentences, GNSS_SKY_SENTENCES), now_ms, &sky) ||
+        !gnss_sky_json(sky, sky_text, sizeof(sky_text)))
+        __builtin_trap();
 
     // The rest is the answer of the receiver to each command
     s_answer = answer_t{true, 0, 0, bytes_t(data + split, data + size), false, true};
