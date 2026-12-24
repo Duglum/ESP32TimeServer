@@ -37,6 +37,29 @@ namespace
     uint32_t s_start_head = 0;
     uint32_t s_start_ms = 0;
 
+    struct sentence_t
+    {
+        uint32_t rx_ms; // esp_timer time in ms (wraps)
+        char text[GNSS_SKY_TEXT_SIZE];
+    };
+
+    // Web server task: one sentence of the ring. false: overwritten since, or while it was copied
+    bool read_sentence(const slot_t *ring, uint32_t number, sentence_t &sentence)
+    {
+        const slot_t &slot = ring[number % GNSS_SKY_SENTENCES];
+        if (slot.seq.load(std::memory_order_acquire) != number + 1)
+            return false;
+        sentence.rx_ms = slot.rx_ms.load(std::memory_order_relaxed);
+        for (size_t w = 0; w < TEXT_WORDS; ++w)
+        {
+            const uint32_t word = slot.words[w].load(std::memory_order_relaxed);
+            memcpy(sentence.text + w * 4, &word, 4);
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        sentence.text[GNSS_SKY_TEXT_SIZE - 1] = '\0';
+        return slot.seq.load(std::memory_order_relaxed) == number + 1;
+    }
+
     bool at_or_after(uint32_t a_ms, uint32_t b_ms)
     {
         return static_cast<int32_t>(a_ms - b_ms) >= 0;
@@ -199,6 +222,7 @@ namespace
         assembly_t groups[GNSS_SKY_GROUPS];
         size_t group_count;
         fields_t fields;
+        sentence_t sentence;
     };
 
     gnss_sky_satellite_t *find_satellite(gnss_sky_t &sky, char system, uint8_t number)
@@ -366,55 +390,36 @@ bool gnss_sky_open(uint32_t now_ms)
     return true;
 }
 
-size_t gnss_sky_copy(gnss_sky_sentence_t *sentences, size_t capacity)
-{
-    slot_t *ring = s_ring.load(std::memory_order_relaxed);
-    if (ring == nullptr || sentences == nullptr)
-        return 0;
-    const uint32_t head = s_head.load(std::memory_order_acquire);
-    uint32_t available = head - s_start_head;
-    available = std::min<uint32_t>(available, static_cast<uint32_t>(std::min(capacity, GNSS_SKY_SENTENCES)));
-    size_t count = 0;
-    for (uint32_t number = head - available; number != head; ++number)
-    {
-        const slot_t &slot = ring[number % GNSS_SKY_SENTENCES];
-        if (slot.seq.load(std::memory_order_acquire) != number + 1)
-            continue; // overwritten since
-        gnss_sky_sentence_t &sentence = sentences[count];
-        sentence.rx_ms = slot.rx_ms.load(std::memory_order_relaxed);
-        for (size_t w = 0; w < TEXT_WORDS; ++w)
-        {
-            const uint32_t word = slot.words[w].load(std::memory_order_relaxed);
-            memcpy(sentence.text + w * 4, &word, 4);
-        }
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (slot.seq.load(std::memory_order_relaxed) != number + 1)
-            continue; // overwritten during the copy
-        sentence.text[GNSS_SKY_TEXT_SIZE - 1] = '\0';
-        ++count;
-    }
-    return count;
-}
-
-bool gnss_sky_build(const gnss_sky_sentence_t *sentences, size_t count, uint32_t now_ms, gnss_sky_t *sky)
+// One pass over the ring. false: the reader task has overwritten sentences that are needed
+static bool build_once(const slot_t *ring, uint32_t now_ms, gnss_sky_t *sky, work_t *work)
 {
     *sky = gnss_sky_t{};
     sky->state = gnss_sky_state_t::incomplete;
-    count = std::min(count, GNSS_SKY_SENTENCES);
-    work_t *work = static_cast<work_t *>(calloc(1, sizeof(work_t)));
-    if (work == nullptr)
-        return false;
+    memset(work, 0, sizeof(*work));
     fields_t &f = work->fields;
+    sentence_t &sentence = work->sentence;
+    // The sentences since the last start that are still there, oldest first: numbers first to first + count - 1
+    const uint32_t head = s_head.load(std::memory_order_acquire);
+    const uint32_t count = std::min<uint32_t>(head - s_start_head, GNSS_SKY_SENTENCES);
+    const uint32_t first = head - count;
 
     // The latest complete group of each talker and signal: messages 1 to n one after the other, with the same numbers
     uint32_t gsa_ms = 0;
-    for (size_t i = 0; i < count; ++i)
+    uint32_t gsa_last = 0;
+    for (uint32_t i = 0; i < count; ++i)
     {
-        if (!split(sentences[i].text, f))
+        if (!read_sentence(ring, first + i, sentence))
+        {
+            if (i >= GNSS_SKY_SENTENCES / 4)
+                return false; // too many are gone: whole groups could be missing
+            continue; // one of the oldest, overwritten since
+        }
+        if (!split(sentence.text, f))
             continue;
         if (is_type(f, "GSA"))
         {
-            gsa_ms = sentences[i].rx_ms;
+            gsa_ms = sentence.rx_ms;
+            gsa_last = i;
             sky->used_reported = age_of(now_ms, gsa_ms) <= GNSS_SKY_EXPIRY_MS;
             continue;
         }
@@ -453,7 +458,7 @@ bool gnss_sky_build(const gnss_sky_sentence_t *sentences, size_t count, uint32_t
             group->next = 0;
             group->complete_count = h.message_count;
             group->complete_in_view = h.in_view;
-            group->complete_ms = sentences[i].rx_ms;
+            group->complete_ms = sentence.rx_ms;
             memcpy(group->complete, group->building, sizeof(group->complete));
         }
     }
@@ -481,7 +486,9 @@ bool gnss_sky_build(const gnss_sky_sentence_t *sentences, size_t count, uint32_t
         for (size_t m = 0; m < group.complete_count; ++m)
         {
             gsv_header_t h{};
-            if (split(sentences[group.complete[m]].text, f) && parse_gsv_header(f, h))
+            if (!read_sentence(ring, first + group.complete[m], sentence))
+                return false;
+            if (split(sentence.text, f) && parse_gsv_header(f, h))
                 add_satellites(*sky, f, h, shared_numbers);
         }
     }
@@ -489,11 +496,24 @@ bool gnss_sky_build(const gnss_sky_sentence_t *sentences, size_t count, uint32_t
     // The latest set of GSA sentences (one or more per system)
     if (sky->used_reported)
     {
+        // The sentences are in the order of their times: back from the latest one to the first of its set
+        uint32_t gsa_first = gsa_last;
+        while (gsa_first > 0)
+        {
+            if (!read_sentence(ring, first + gsa_first - 1, sentence))
+                return false;
+            if (gsa_ms - sentence.rx_ms > GNSS_SKY_GSA_SET_MS)
+                break;
+            --gsa_first;
+        }
         uint8_t listed[128] = {}; // by system letter: satellites in its latest sentence + 1
-        for (size_t i = 0; i < count; ++i)
-            if (gsa_ms - sentences[i].rx_ms <= GNSS_SKY_GSA_SET_MS && split(sentences[i].text, f) && is_type(f, "GSA") &&
-                f.count >= GSA_SYSTEM_FIELD - 3)
+        for (uint32_t i = gsa_first; i <= gsa_last; ++i)
+        {
+            if (!read_sentence(ring, first + i, sentence))
+                return false;
+            if (split(sentence.text, f) && is_type(f, "GSA") && f.count >= GSA_SYSTEM_FIELD - 3)
                 add_used(*sky, f, shared_numbers, listed);
+        }
         for (size_t i = 0; i < sky->satellite_count; ++i)
         {
             gnss_sky_satellite_t &satellite = sky->satellites[i];
@@ -502,9 +522,26 @@ bool gnss_sky_build(const gnss_sky_sentence_t *sentences, size_t count, uint32_t
                 satellite.used = gnss_sky_used_t::no;
         }
     }
-    free(work);
     std::sort(sky->satellites, sky->satellites + sky->satellite_count, satellite_before);
     return true;
+}
+
+bool gnss_sky_build(uint32_t now_ms, gnss_sky_t *sky)
+{
+    *sky = gnss_sky_t{};
+    sky->state = gnss_sky_state_t::incomplete;
+    const slot_t *ring = s_ring.load(std::memory_order_relaxed);
+    if (ring == nullptr)
+        return true; // never opened
+    work_t *work = static_cast<work_t *>(malloc(sizeof(work_t)));
+    if (work == nullptr)
+        return false;
+    // The ring holds seconds and a pass takes a few ms, so a second one is rare
+    bool built = false;
+    for (int tries = 0; tries < 5 && !built; ++tries)
+        built = build_once(ring, now_ms, sky, work);
+    free(work);
+    return built;
 }
 
 void gnss_sky_judge(uint32_t now_ms, gnss_sky_t *sky)
@@ -522,6 +559,19 @@ void gnss_sky_judge(uint32_t now_ms, gnss_sky_t *sky)
         sky->state = now_ms < GNSS_SKY_START_MS ? gnss_sky_state_t::waiting : gnss_sky_state_t::no_gsv;
     else
         sky->state = recorded_ms < GNSS_SKY_START_MS ? gnss_sky_state_t::waiting : gnss_sky_state_t::incomplete;
+}
+
+size_t gnss_sky_json_size(const gnss_sky_t &sky)
+{
+    // The longest text of each part (host test: the longest answer fits, and with little to spare)
+    static constexpr size_t frame = sizeof("{\"state\":\"incomplete\",\"age_ms\":4294967295,\"used_reported\":false,\"truncated\":false,\"groups\":[],\"satellites\":[]}");
+    static constexpr size_t group = sizeof("{\"talker\":\"GP\",\"signal\":\"L1 P(Y)\",\"in_view\":255},") - 1;
+    static constexpr size_t satellite = sizeof("{\"sys\":\"S\",\"nr\":255,\"el\":-90,\"az\":359,\"used\":false,\"cn0\":[]},") - 1;
+    static constexpr size_t signal = sizeof("[\"L1 P(Y)\",255],") - 1;
+    size_t size = frame + sky.group_count * group + sky.satellite_count * satellite;
+    for (size_t i = 0; i < sky.satellite_count; ++i)
+        size += sky.satellites[i].signal_count * signal;
+    return size;
 }
 
 bool gnss_sky_json(const gnss_sky_t &sky, char *text, size_t text_size)

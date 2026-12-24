@@ -122,7 +122,18 @@ static void test_master_messages()
     size_t length = ptp::build_sync(m, sizeof(m), port, 4, 1000000000LL);
     CHECK(!ptp_auth_append(m, length + PTP_AUTH_TLV_SIZE - 1, &length) && length == ptp::SYNC_SIZE);
     m[1] = 0x02; // minorVersionPTP 0: not signed
-    CHECK(!ptp_auth_append(m, sizeof(m), &length));
+    int32_t error = 1;
+    CHECK(!ptp_auth_append(m, sizeof(m), &length, &error) && error == 0);
+
+    // The hash fails (e.g. no memory for its context): the cause is told, the message is unsigned again
+    length = ptp::build_sync(m, sizeof(m), port, 5, 1000000000LL);
+    uint8_t before[ptp::SYNC_SIZE];
+    memcpy(before, m, sizeof(before));
+    host_psa_forced_status() = PSA_ERROR_BAD_STATE;
+    CHECK(!ptp_auth_append(m, sizeof(m), &length, &error) && error == PSA_ERROR_BAD_STATE);
+    CHECK(length == ptp::SYNC_SIZE && memcmp(m, before, sizeof(before)) == 0);
+    host_psa_forced_status() = PSA_SUCCESS;
+    CHECK(ptp_auth_append(m, sizeof(m), &length, &error) && error == 0 && length == ptp::SYNC_SIZE + PTP_AUTH_TLV_SIZE);
 }
 
 static void test_received()

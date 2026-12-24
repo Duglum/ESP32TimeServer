@@ -13,9 +13,10 @@
 // The time has priority, so the GNSS reader task does next to nothing here: while the page asks for the sky view (the
 // last call of gnss_sky_open() at most GNSS_SKY_OPEN_MS ago) it copies each GSV and GSA sentence with a correct checksum
 // into a ring; otherwise it only notes when a GSV arrived. It never waits: the ring has no lock (one writer, each slot
-// with a sequence number that the web server task checks before and after its copy). Everything else - putting the
-// groups together, merging the signals of a satellite, the JSON text - runs in the web server task from a copy of the
-// ring. The ring (about 13 kB) is allocated by the web server task at the first opening, like that of the console.
+// with a sequence number that the web server task checks before and after it copies one). Everything else - putting the
+// groups together, merging the signals of a satellite, the JSON text - runs in the web server task. It reads the ring
+// sentence by sentence, without a copy of it, and starts again when the reader task overwrote one that it needs. The
+// ring (about 13 kB) is allocated by the web server task at the first opening, like that of the console.
 
 static constexpr uint32_t GNSS_SKY_OPEN_MS = 15000;   // recording goes on this long after a request (the page asks every 10 s)
 static constexpr uint32_t GNSS_SKY_EXPIRY_MS = 10000; // an older group does not count (as GSV_GROUP_EXPIRY_US)
@@ -29,7 +30,6 @@ static constexpr size_t GNSS_SKY_GROUPS = 24;         // talker and signal, e.g.
 static constexpr size_t GNSS_SKY_MESSAGES = 16;       // sentences of one group (64 satellites)
 static constexpr size_t GNSS_SKY_SATELLITES = 96;
 static constexpr size_t GNSS_SKY_SIGNALS = 6;         // per satellite
-static constexpr size_t GNSS_SKY_JSON_SIZE = 18 * 1024; // the longest answer fits (host test)
 
 // ---- Reader task of custom/gnss_uart ----
 
@@ -37,12 +37,6 @@ static constexpr size_t GNSS_SKY_JSON_SIZE = 18 * 1024; // the longest answer fi
 void gnss_sky_note(const char *sentence, bool gsv, uint32_t now_ms);
 
 // ---- Web server task ----
-
-struct gnss_sky_sentence_t
-{
-    uint32_t rx_ms; // esp_timer time in ms (wraps)
-    char text[GNSS_SKY_TEXT_SIZE];
-};
 
 struct gnss_sky_signal_t
 {
@@ -100,12 +94,13 @@ struct gnss_sky_t
 
 // Starts the recording or keeps it running for GNSS_SKY_OPEN_MS more. false: no memory for the ring.
 bool gnss_sky_open(uint32_t now_ms);
-// Copies the recorded sentences since the last start, oldest first; returns their number (at most GNSS_SKY_SENTENCES)
-size_t gnss_sky_copy(gnss_sky_sentence_t *sentences, size_t capacity);
-// Puts the sky view together from the sentences (oldest first); state only ok or incomplete. false: out of memory.
-bool gnss_sky_build(const gnss_sky_sentence_t *sentences, size_t count, uint32_t now_ms, gnss_sky_t *sky);
+// Puts the sky view together from the sentences recorded since the last start; state only ok or incomplete. false: out
+// of memory (or the reader task overwrote sentences during every one of several tries, not known to happen).
+bool gnss_sky_build(uint32_t now_ms, gnss_sky_t *sky);
 // The state of an answer without a complete group (waiting, no_gsv, incomplete), and waiting for the first whole second
 void gnss_sky_judge(uint32_t now_ms, gnss_sky_t *sky);
+// Room that the answer of this sky needs at most, with its NUL (35 satellites with 3 signals: about 4 kB)
+size_t gnss_sky_json_size(const gnss_sky_t &sky);
 // The answer of GET /api/sky; false if it does not fit
 bool gnss_sky_json(const gnss_sky_t &sky, char *text, size_t text_size);
 

@@ -115,6 +115,18 @@ static const char *ptp_reason_name(ptp_reason_t reason)
     return "?";
 }
 
+// Why a message was not sent (order of WEB_PTP_SEND_FAILURES in web/web_server.h)
+enum class ptp_send_failure_t : uint8_t
+{
+    sign = 0,      // the AUTHENTICATION TLV could not be made (error: psa_status_t)
+    encapsulation, // the UDP encapsulation refused the message
+    busy,          // transmit mutex not free within 5 ms
+    not_ready,     // PTP clock not ready, or an Ethernet recovery has just begun
+    emac,          // the Ethernet MAC did not take the frame (error: esp_err_t)
+    count
+};
+static constexpr size_t PTP_SEND_FAILURES = static_cast<size_t>(ptp_send_failure_t::count);
+
 struct ptp_counters_t
 {
     std::atomic<uint32_t> sync_sent{0};
@@ -128,7 +140,11 @@ struct ptp_counters_t
     std::atomic<uint32_t> ignored{0};             // other message types, other domains
     std::atomic<uint32_t> rx_timestamp_misses{0}; // Delay_Req without a usable receive time stamp (or the clock changed)
     std::atomic<uint32_t> tx_timestamp_misses{0}; // Sync without a usable transmit time stamp (no Follow_Up)
-    std::atomic<uint32_t> transmit_failures{0};
+    std::atomic<uint32_t> transmit_failures{0};   // all causes
+    std::atomic<uint32_t> send_failures[PTP_SEND_FAILURES] = {}; // by ptp_send_failure_t
+    std::atomic<uint8_t> last_failure{0};         // the last one: cause, error and uptime
+    std::atomic<int32_t> last_failure_error{0};
+    std::atomic<uint32_t> last_failure_s{0};
     std::atomic<uint32_t> foreign_announces{0};   // Announces of other masters in our domain
     std::atomic<uint32_t> auth_rejected{0};       // Delay_Req / Announce whose AUTHENTICATION TLV does not verify
     std::atomic<uint32_t> unsigned_refused{0};    // unsigned Delay_Req / Announce while authentication is required
@@ -436,6 +452,16 @@ static void ptp_udp_maintain(uint8_t transport, bool enabled)
 
 // ---- Transmit ----
 
+static void ptp_count_failure(uint8_t transport, ptp_send_failure_t cause, int32_t error)
+{
+    ptp_counters_t &counters = s_ptp_counters[transport];
+    counters.transmit_failures.fetch_add(1, std::memory_order_relaxed);
+    counters.send_failures[static_cast<size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
+    counters.last_failure.store(static_cast<uint8_t>(cause), std::memory_order_relaxed);
+    counters.last_failure_error.store(error, std::memory_order_relaxed);
+    counters.last_failure_s.store(static_cast<uint32_t>(esp_timer_get_time() / 1000000LL), std::memory_order_relaxed);
+}
+
 // Sends a PTP message on a transport. timestamp != nullptr: with the hardware transmit time stamp (left zero if the
 // EMAC gave none or it is implausible). The transmit mutex of the hardware NTP path is taken for a few ms at most:
 // a Sync that cannot be sent in time is skipped (counted), nothing waits longer.
@@ -473,7 +499,7 @@ static bool ptp_send(uint8_t transport, const uint8_t *message, size_t message_l
         {
             // Not silent: a message the encapsulation refuses is a transmit failure (4.107 sent no signed UDP at all
             // because of the 64 byte limit, and nothing counted it)
-            s_ptp_counters[transport].transmit_failures.fetch_add(1, std::memory_order_relaxed);
+            ptp_count_failure(transport, ptp_send_failure_t::encapsulation, 0);
             return false;
         }
     }
@@ -485,10 +511,11 @@ static bool ptp_send(uint8_t transport, const uint8_t *message, size_t message_l
         return false;
     if (xSemaphoreTake(s_hardware_ntp_transmit_mutex, pdMS_TO_TICKS(5)) != pdTRUE)
     {
-        s_ptp_counters[transport].transmit_failures.fetch_add(1, std::memory_order_relaxed);
+        ptp_count_failure(transport, ptp_send_failure_t::busy, 0);
         return false;
     }
     esp_err_t result = ESP_ERR_INVALID_STATE;
+    bool ready = false;
     // Reserve behind the time stamp, as in transmit_with_hw_timestamp(): protects the stack if ctrl is larger
     struct
     {
@@ -498,6 +525,7 @@ static bool ptp_send(uint8_t transport, const uint8_t *message, size_t message_l
     if (s_ptp_clock_ready.load(std::memory_order_acquire) &&
         !s_ethernet_recovery_in_progress.load(std::memory_order_acquire))
     {
+        ready = true;
         result = timestamp != nullptr
                      ? esp_eth_transmit_ctrl_vargs(handle, &ctrl, 2, frame, static_cast<uint32_t>(frame_length))
                      : esp_eth_transmit(handle, frame, static_cast<uint32_t>(frame_length));
@@ -505,7 +533,7 @@ static bool ptp_send(uint8_t transport, const uint8_t *message, size_t message_l
     xSemaphoreGive(s_hardware_ntp_transmit_mutex);
     if (result != ESP_OK)
     {
-        s_ptp_counters[transport].transmit_failures.fetch_add(1, std::memory_order_relaxed);
+        ptp_count_failure(transport, ready ? ptp_send_failure_t::emac : ptp_send_failure_t::not_ready, ready ? result : 0);
         return false;
     }
     if (timestamp != nullptr && timestamp_is_valid(&ctrl.ts))
@@ -617,9 +645,10 @@ static bool ptp_sign(const ptp::PortConfig &port_config, uint8_t *message, size_
 {
     if (length == 0 || !port_config.authenticated)
         return length != 0;
-    if (ptp_auth_append(message, capacity, &length))
+    int32_t error = 0;
+    if (ptp_auth_append(message, capacity, &length, &error))
         return true;
-    s_ptp_counters[transport].transmit_failures.fetch_add(1, std::memory_order_relaxed);
+    ptp_count_failure(transport, ptp_send_failure_t::sign, error);
     return false;
 }
 
@@ -1020,6 +1049,12 @@ void app_get_ptp_status(web_ptp_status_t &status)
         port.rx_timestamp_misses = c.rx_timestamp_misses.load(std::memory_order_relaxed);
         port.tx_timestamp_misses = c.tx_timestamp_misses.load(std::memory_order_relaxed);
         port.transmit_failures = c.transmit_failures.load(std::memory_order_relaxed);
+        static_assert(WEB_PTP_SEND_FAILURES == PTP_SEND_FAILURES);
+        for (size_t i = 0; i < PTP_SEND_FAILURES; ++i)
+            port.send_failures[i] = c.send_failures[i].load(std::memory_order_relaxed);
+        port.last_failure = c.last_failure.load(std::memory_order_relaxed);
+        port.last_failure_error = c.last_failure_error.load(std::memory_order_relaxed);
+        port.last_failure_s = c.last_failure_s.load(std::memory_order_relaxed);
         port.foreign_announces = c.foreign_announces.load(std::memory_order_relaxed);
         port.auth_rejected = c.auth_rejected.load(std::memory_order_relaxed);
         port.unsigned_refused = c.unsigned_refused.load(std::memory_order_relaxed);

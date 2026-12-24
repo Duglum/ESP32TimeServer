@@ -10,9 +10,12 @@
 #include "host_stubs.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cJSON.h>
+#include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -71,17 +74,16 @@ namespace
     }
 
     gnss_sky_t s_sky;
-    char s_text[GNSS_SKY_JSON_SIZE];
+    char s_text[18 * 1024];
 
     // As the handler of GET /api/sky
     const gnss_sky_t &look()
     {
-        static gnss_sky_sentence_t sentences[GNSS_SKY_SENTENCES];
         CHECK(gnss_sky_open(now_ms()));
-        const size_t count = gnss_sky_copy(sentences, GNSS_SKY_SENTENCES);
-        CHECK(gnss_sky_build(sentences, count, now_ms(), &s_sky));
+        CHECK(gnss_sky_build(now_ms(), &s_sky));
         gnss_sky_judge(now_ms(), &s_sky);
-        CHECK(gnss_sky_json(s_sky, s_text, sizeof(s_text)));
+        CHECK(gnss_sky_json_size(s_sky) <= sizeof(s_text));
+        CHECK(gnss_sky_json(s_sky, s_text, gnss_sky_json_size(s_sky))); // the room it asks for is always enough
         return s_sky;
     }
 
@@ -437,11 +439,13 @@ namespace
             for (gnss_sky_signal_t &signal : s.signals)
                 signal = {2, 99}; // L1 P(Y), the longest name
         }
-        static char big[GNSS_SKY_JSON_SIZE + 1024];
+        static char big[32 * 1024];
         CHECK(gnss_sky_json(worst, big, sizeof(big)));
         const size_t length = std::strlen(big);
-        std::printf("longest answer: %u bytes of %u\n", static_cast<unsigned int>(length), static_cast<unsigned int>(GNSS_SKY_JSON_SIZE));
-        CHECK(length < GNSS_SKY_JSON_SIZE);
+        const size_t room = gnss_sky_json_size(worst);
+        std::printf("longest answer: %u bytes of %u\n", static_cast<unsigned int>(length), static_cast<unsigned int>(room));
+        CHECK(length < room && room < length + 1024); // enough, and not much too much
+        CHECK(room < 18 * 1024);
         CHECK(gnss_sky_json(worst, big, length + 1));
         CHECK(!gnss_sky_json(worst, big, length));
     }
@@ -509,6 +513,68 @@ namespace
         CHECK(!s_sky.used_reported && used('G', 5) == unknown);
     }
 
+    // The reader task writes while the sky is put together: always whole groups, never a mix, or no answer
+    void test_concurrent_writer()
+    {
+        start();
+        const std::vector<std::string> second = nine_groups();
+        // The reader hands over the sentence without the end of the line
+        std::vector<std::string> sentences;
+        for (const std::string &sentence : second)
+            sentences.push_back(sentence.substr(0, sentence.size() - 2));
+        sentences.push_back("$GNGSA,A,3,05,11,,,,,,,,,,,1.5,0.9,1.2,1*00");
+        // A second of the receiver takes the writer less than 1 ms; the reader looks from 5 s later, so that neither the
+        // sentences it writes meanwhile nor a pause of a thread make an age of more than 10 s or less than 0
+        std::atomic<uint32_t> second_ms{now_ms()};
+        const uint32_t far_ms = now_ms() + 1000000000;
+        std::atomic<bool> stop{false};
+        std::atomic<uint32_t> written{0};
+        std::atomic<int> pause_us{50};
+        CHECK(gnss_sky_open(far_ms)); // stays on without further calls
+        const auto write_second = [&]
+        {
+            uint32_t offset_ms = 0;
+            for (const std::string &sentence : sentences)
+            {
+                gnss_sky_note(sentence.c_str(), sentence.compare(3, 3, "GSA") != 0, second_ms.load() + offset_ms);
+                offset_ms += 10;
+                ++written;
+                const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(pause_us.load());
+                while (std::chrono::steady_clock::now() < until)
+                {
+                }
+            }
+            second_ms += 1000;
+        };
+        for (int round = 0; round < 8; ++round) // the ring is full
+            write_second();
+        std::thread writer([&]
+                           {
+            while (!stop.load())
+                write_second(); });
+        int answers = 0;
+        int none = 0;
+        for (int i = 0; i < 6000; ++i)
+        {
+            pause_us = i < 4000 ? 50 : 0; // 0: the writer goes round the ring during a pass, many tries fail
+            if (!gnss_sky_build(second_ms.load() + 4000, &s_sky))
+            {
+                ++none;
+                continue;
+            }
+            ++answers;
+            CHECK_EQ(s_sky.satellite_count, 27);
+            CHECK_EQ(s_sky.group_count, 9);
+            CHECK(s_sky.used_reported && find('G', 5)->used == gnss_sky_used_t::yes && find('G', 2)->used == gnss_sky_used_t::no);
+            CHECK(cn0(find('G', 5), 1) == 39 && cn0(find('G', 5), 8) == 43 && cn0(find('E', 31), 7) == 30);
+        }
+        stop = true;
+        writer.join();
+        std::printf("concurrent writer: %d answers, %d without one, %u sentences\n", answers, none, static_cast<unsigned int>(written.load()));
+        CHECK(answers > 1000);
+        gnss_sky_note("$GPGSV,1,1,00*79", true, far_ms + 20000); // the recording ends
+    }
+
     // The satellite count of gnss_nmea.cpp and the time do not depend on the sky view
     void test_nothing_else_changes()
     {
@@ -561,6 +627,7 @@ int main(int argc, char **argv)
     test_numbering();
     test_limits();
     test_used();
+    test_concurrent_writer();
     test_nothing_else_changes();
     test_states(); // last: it lets the 32-bit clock wrap
     std::printf("gnss_sky_test: %d checks, %d failed\n", host_checks, host_failures);

@@ -3030,6 +3030,17 @@ namespace
             cJSON_AddNumberToObject(item, "rx_timestamp_misses", port.rx_timestamp_misses);
             cJSON_AddNumberToObject(item, "tx_timestamp_misses", port.tx_timestamp_misses);
             cJSON_AddNumberToObject(item, "transmit_failures", port.transmit_failures);
+            if (port.transmit_failures > 0)
+            {
+                static const char *const causes[WEB_PTP_SEND_FAILURES] = {"sign", "encapsulation", "busy", "not_ready", "emac"};
+                cJSON *by_cause = cJSON_AddObjectToObject(item, "transmit_failure_causes");
+                for (size_t i = 0; i < WEB_PTP_SEND_FAILURES; ++i)
+                    cJSON_AddNumberToObject(by_cause, causes[i], port.send_failures[i]);
+                cJSON *last = cJSON_AddObjectToObject(item, "last_transmit_failure");
+                cJSON_AddStringToObject(last, "cause", port.last_failure < WEB_PTP_SEND_FAILURES ? causes[port.last_failure] : "?");
+                cJSON_AddNumberToObject(last, "error", port.last_failure_error);
+                cJSON_AddNumberToObject(last, "uptime_s", port.last_failure_s);
+            }
             cJSON_AddNumberToObject(item, "foreign_announces", port.foreign_announces);
             cJSON_AddNumberToObject(item, "auth_rejected", port.auth_rejected);
             cJSON_AddNumberToObject(item, "unsigned_refused", port.unsigned_refused);
@@ -3422,29 +3433,28 @@ namespace
         if (check_session(req, false, token) != gate_t::passed)
             return ESP_OK;
         const auto now_ms = []() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); };
-        struct buffers_t // about 33 kB while the answer is made
+        // Small blocks only (the PTP signatures and the TLS connections need the heap too): the satellites, about 2 kB,
+        // and then the text with the room that they need, 2 to 5 kB
+        gnss_sky_t *sky = gnss_sky_open(now_ms()) ? static_cast<gnss_sky_t *>(malloc(sizeof(gnss_sky_t))) : nullptr;
+        const uint32_t built_ms = now_ms();
+        if (sky == nullptr || !gnss_sky_build(built_ms, sky))
         {
-            gnss_sky_sentence_t sentences[GNSS_SKY_SENTENCES];
-            gnss_sky_t sky;
-            char text[GNSS_SKY_JSON_SIZE];
-        };
-        buffers_t *b = gnss_sky_open(now_ms()) ? static_cast<buffers_t *>(malloc(sizeof(buffers_t))) : nullptr;
-        if (b == nullptr)
+            free(sky);
             return send_out_of_memory(req);
-        const size_t count = gnss_sky_copy(b->sentences, GNSS_SKY_SENTENCES);
-        const uint32_t built_ms = now_ms(); // after the copy: no sentence is newer
+        }
+        gnss_sky_judge(built_ms, sky);
+        const size_t text_size = gnss_sky_json_size(*sky);
+        char *text = static_cast<char *>(malloc(text_size));
+        const bool complete = text != nullptr && gnss_sky_json(*sky, text, text_size);
+        free(sky);
         esp_err_t err = ESP_OK;
-        if (!gnss_sky_build(b->sentences, count, built_ms, &b->sky))
+        if (complete)
+            err = send_text(req, "200 OK", text);
+        else if (text == nullptr)
             err = send_out_of_memory(req);
         else
-        {
-            gnss_sky_judge(built_ms, &b->sky);
-            if (gnss_sky_json(b->sky, b->text, sizeof(b->text)))
-                err = send_text(req, "200 OK", b->text);
-            else
-                err = send_error(req, "500 Internal Server Error", "The answer is too long");
-        }
-        free(b);
+            err = send_error(req, "500 Internal Server Error", "The answer is too long");
+        free(text);
         return err;
     }
 

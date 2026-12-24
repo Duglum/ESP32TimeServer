@@ -62,5 +62,6 @@ bool ptp_auth_required();
 ptp_auth_result_t ptp_auth_verify(const uint8_t *message, size_t length);
 
 // Appends the TLV to a complete unsigned message of *length bytes (minorVersionPTP must already be 1), sets its
-// messageLength and the ICV. false: not available, buffer too small or not a known message.
-bool ptp_auth_append(uint8_t *message, size_t capacity, size_t *length);
+// messageLength and the ICV. false: not available, buffer too small or not a known message (*error 0), or the hash
+// failed (*error: its psa_status_t, e.g. -141 without memory: the SHA driver of ESP-IDF allocates for every hash).
+bool ptp_auth_append(uint8_t *message, size_t capacity, size_t *length, int32_t *error = nullptr);

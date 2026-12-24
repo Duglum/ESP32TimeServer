@@ -127,9 +127,9 @@ namespace
     }
 
     // One SHA-256 over pad (one block) and the data; with zero_correction the bytes 8 to 15 of data (correctionField
-    // of the PTP header) count as zero. Each step is checked on its own.
-    static bool hash_block_and_data(const uint8_t pad[HMAC_BLOCK_SIZE], const uint8_t *data, size_t length, bool zero_correction,
-                                    uint8_t digest[SHA256_SIZE])
+    // of the PTP header) count as zero. Each step is checked on its own; the first error is returned.
+    static psa_status_t hash_block_and_data(const uint8_t pad[HMAC_BLOCK_SIZE], const uint8_t *data, size_t length, bool zero_correction,
+                                            uint8_t digest[SHA256_SIZE])
     {
         static constexpr uint8_t zeros[8] = {};
         size_t digest_length = 0;
@@ -151,27 +151,27 @@ namespace
         if (status == PSA_SUCCESS)
             status = psa_hash_finish(&operation, digest, SHA256_SIZE, &digest_length);
         psa_hash_abort(&operation);
-        return status == PSA_SUCCESS && digest_length == SHA256_SIZE;
+        return status == PSA_SUCCESS && digest_length != SHA256_SIZE ? PSA_ERROR_BUFFER_TOO_SMALL : status;
     }
 
     // HMAC-SHA256 (RFC 2104; the key is shorter than a block) of message[0, length), truncated to the ICV size.
     // length is at least 34 (a PTP header).
-    static bool calculate_icv(const auth_key_t &key, const uint8_t *message, size_t length, bool zero_correction,
-                              uint8_t icv[PTP_AUTH_ICV_SIZE])
+    static psa_status_t calculate_icv(const auth_key_t &key, const uint8_t *message, size_t length, bool zero_correction,
+                                      uint8_t icv[PTP_AUTH_ICV_SIZE])
     {
         uint8_t pad[HMAC_BLOCK_SIZE];
         uint8_t inner[SHA256_SIZE];
         memset(pad, 0x36, sizeof(pad));
         for (size_t i = 0; i < PTP_AUTH_KEY_LENGTH; ++i)
             pad[i] ^= key.value[i];
-        bool ok = hash_block_and_data(pad, message, length, zero_correction, inner);
-        if (ok)
+        psa_status_t status = hash_block_and_data(pad, message, length, zero_correction, inner);
+        if (status == PSA_SUCCESS)
         {
             for (size_t i = 0; i < HMAC_BLOCK_SIZE; ++i)
                 pad[i] ^= 0x36 ^ 0x5c;
             uint8_t outer[SHA256_SIZE];
-            ok = hash_block_and_data(pad, inner, sizeof(inner), false, outer);
-            if (ok)
+            status = hash_block_and_data(pad, inner, sizeof(inner), false, outer);
+            if (status == PSA_SUCCESS)
                 memcpy(icv, outer, PTP_AUTH_ICV_SIZE);
             mbedtls_platform_zeroize(outer, sizeof(outer));
         }
@@ -179,7 +179,7 @@ namespace
         // memset() of a local at its end (seen in the release object)
         mbedtls_platform_zeroize(pad, sizeof(pad));
         mbedtls_platform_zeroize(inner, sizeof(inner));
-        return ok;
+        return status;
     }
 } // namespace
 
@@ -275,14 +275,16 @@ ptp_auth_result_t ptp_auth_verify(const uint8_t *message, size_t length)
         return other_association ? ptp_auth_result_t::malformed : ptp_auth_result_t::unknown_key;
     }
     uint8_t icv[PTP_AUTH_ICV_SIZE];
-    const bool valid = calculate_icv(snapshot.key, message, length - PTP_AUTH_ICV_SIZE, snapshot.mutable_correction, icv) &&
+    const bool valid = calculate_icv(snapshot.key, message, length - PTP_AUTH_ICV_SIZE, snapshot.mutable_correction, icv) == PSA_SUCCESS &&
                        constant_time_equal(icv, tlv + 10, PTP_AUTH_ICV_SIZE);
     mbedtls_platform_zeroize(&snapshot, sizeof(snapshot));
     return valid ? ptp_auth_result_t::valid : ptp_auth_result_t::invalid_mac;
 }
 
-bool ptp_auth_append(uint8_t *message, size_t capacity, size_t *length)
+bool ptp_auth_append(uint8_t *message, size_t capacity, size_t *length, int32_t *error)
 {
+    if (error != nullptr)
+        *error = 0;
     if (message == nullptr || length == nullptr || *length < 34 || *length > capacity ||
         capacity - *length < PTP_AUTH_TLV_SIZE || body_size(message[0]) != *length ||
         read_u16(message + 2) != *length || message[1] != 0x12 || !s_available.load(std::memory_order_acquire))
@@ -307,10 +309,12 @@ bool ptp_auth_append(uint8_t *message, size_t capacity, size_t *length)
         tlv[6 + i] = static_cast<uint8_t>(snapshot.key.id >> (24 - 8 * i));
     message[2] = static_cast<uint8_t>(total >> 8);
     message[3] = static_cast<uint8_t>(total);
-    const bool ok = calculate_icv(snapshot.key, message, total - PTP_AUTH_ICV_SIZE, snapshot.mutable_correction, tlv + 10);
+    const psa_status_t status = calculate_icv(snapshot.key, message, total - PTP_AUTH_ICV_SIZE, snapshot.mutable_correction, tlv + 10);
     mbedtls_platform_zeroize(&snapshot, sizeof(snapshot));
-    if (!ok)
+    if (status != PSA_SUCCESS)
     {
+        if (error != nullptr)
+            *error = status;
         // Back to the unsigned message (the caller does not send it: no unsigned fallback)
         message[2] = static_cast<uint8_t>(*length >> 8);
         message[3] = static_cast<uint8_t>(*length);

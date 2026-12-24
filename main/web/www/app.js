@@ -1596,6 +1596,15 @@
         li.appendChild(document.createTextNode(t('rate limited {l}, dropped {d}, invalid {i}, ignored {g}, receive stamp missing {rx}, transmit stamp missing {tx}, send failures {sf}', {
           l: port.rate_limited, d: port.drops, i: port.invalid, g: port.ignored, rx: port.rx_timestamp_misses, tx: port.tx_timestamp_misses, sf: port.transmit_failures })));
       }
+      const causes = port.transmit_failure_causes;
+      const last = port.last_transmit_failure;
+      if (causes && last) {
+        const names = { sign: t('signing'), encapsulation: t('UDP frame'), busy: t('transmitter busy'), not_ready: t('clock or link not ready'), emac: t('Ethernet MAC') };
+        li.appendChild(document.createElement('br'));
+        li.appendChild(document.createTextNode(t('not sent because of: {list}; the last one at uptime {u} ({c}, error {e})', {
+          list: Object.keys(names).filter((k) => causes[k] > 0).map((k) => names[k] + ' ' + causes[k]).join(', '),
+          u: duration(last.uptime_s), c: names[last.cause] || last.cause, e: last.error })));
+      }
       if (port.auth_rejected > 0 || port.unsigned_refused > 0) {
         li.appendChild(document.createElement('br'));
         li.appendChild(document.createTextNode(t('authentication: {r} rejected (key, ICV or TLV), {u} unsigned refused', {

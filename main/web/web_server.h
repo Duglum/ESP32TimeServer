@@ -225,6 +225,7 @@ struct web_diag_t
 // the start and the current followers
 static constexpr size_t WEB_PTP_TRANSPORTS = 3;
 static constexpr size_t WEB_PTP_FOLLOWERS = 96;
+static constexpr size_t WEB_PTP_SEND_FAILURES = 5; // signing, encapsulation, busy, not ready, Ethernet MAC
 
 struct web_ptp_port_t
 {
@@ -242,7 +243,11 @@ struct web_ptp_port_t
     uint32_t ignored;
     uint32_t rx_timestamp_misses;
     uint32_t tx_timestamp_misses;
-    uint32_t transmit_failures;
+    uint32_t transmit_failures;                    // all causes
+    uint32_t send_failures[WEB_PTP_SEND_FAILURES]; // by cause (ptp_send_failure_t)
+    uint8_t last_failure;                          // cause of the last one, only with transmit_failures > 0
+    int32_t last_failure_error;                    // signing: psa_status_t, Ethernet MAC: esp_err_t, else 0
+    uint32_t last_failure_s;                       // uptime
     uint32_t foreign_announces;
     uint32_t auth_rejected;    // Delay_Req / Announce with an AUTHENTICATION TLV that did not verify
     uint32_t unsigned_refused; // unsigned Delay_Req / Announce while PTP authentication is required
