@@ -17,6 +17,7 @@ set(MAIN_SOURCES
         "custom/gnss_uart.cpp"
         "custom/gnss_ubx.cpp"
         "custom/ntp_auth.cpp"
+        "custom/ntp_rx_time.cpp"
         "custom/pps_edge_anchor.cpp"
         "custom/pps_edge_gate.cpp"
         "custom/ptp_auth.cpp"

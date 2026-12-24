@@ -56,6 +56,7 @@
 
 #include "custom/app_metadata.h"
 #include "custom/crash_dump.h"
+#include "custom/ntp_rx_time.h"
 #include "custom/pps_edge_anchor.h"
 #include "custom/pps_edge_gate.h"
 #include "custom/tx_delay_rule.h"
@@ -3561,6 +3562,13 @@ static bool udp_checksum_is_valid(const uint8_t *source, const uint8_t *destinat
     return ones_complement_fold(sum) == 0xFFFFU;
 }
 
+// Time of one byte on the current Ethernet link in ns, 0 while the link is down or its speed is unknown. Written by the
+// Ethernet event handler only (update_ethernet_byte_time()), so the request path never asks the driver for the speed.
+static std::atomic<uint32_t> s_eth_byte_time_ns{0};
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "read in the request path");
+
+// Time stamp of the EMAC (start of the frame, received or sent) as true time in NTP format. T3 and the PTP time stamps
+// stay there; only the T2 of an NTP request is moved to the end of its frame (process_hardware_ntp_request()).
 static uint64_t ntp64_from_hardware_timestamp(const eth_mac_time_t &timestamp)
 {
     const uint64_t seconds = NTP_EPOCH_OFFSET + timestamp.seconds;
@@ -4080,7 +4088,13 @@ static esp_err_t process_hardware_ntp_request(esp_eth_handle_t handle, uint8_t *
         return ESP_OK;
     }
 
-    const uint64_t receive_time = ntp64_from_hardware_timestamp(receive_timestamp);
+    // T2 is the end of the received frame (RFC 9769, section 1; custom/ntp_rx_time.h), the EMAC stamps its start. Both
+    // parsers have checked that the UDP datagram ends with the IP packet and within the frame. This T2 is used everywhere:
+    // in the reply and in the stored exchange, where the next interleaved request looks it up. T3 stays later than T2 at
+    // every link speed: the driver hands a frame over only after its end, so all of the processing lies between them.
+    const size_t datagram_end = udp_offset + static_cast<size_t>((frame[udp_offset + 4] << 8) | frame[udp_offset + 5]);
+    const uint64_t receive_time = ntp_rx_end_of_frame(ntp64_from_hardware_timestamp(receive_timestamp), datagram_end,
+                                                      s_eth_byte_time_ns.load(std::memory_order_relaxed));
 #if MQTT_ENABLED
     if (mqtt_on())
     {
@@ -9662,6 +9676,25 @@ static void setup_mqtt()
 #endif
 }
 
+// Stores the time of one byte at the negotiated link speed for the receive time stamps of the NTP requests (0: link
+// down or speed unknown, no correction). The driver sets the speed before it reports the link, and only at a link-up,
+// so a link that comes back with another speed (also after an Ethernet recovery, which stops and starts the driver)
+// passes through 0. A request is answered only once the device has an address, which it loses at every link-down and gets
+// again after this event, so the value is there before the first answer. (Only a static IPv4 address set on the web page
+// while the link is down is there earlier: a request between the driver's link-up and this event gets a T2 at the start of
+// its frame.)
+static void update_ethernet_byte_time(bool link_up)
+{
+    uint32_t speed_mbps = 0;
+    eth_speed_t speed = ETH_SPEED_MAX;
+    if (link_up && esp_eth_ioctl(s_eth_handle, ETH_CMD_G_SPEED, &speed) == ESP_OK)
+        speed_mbps = speed == ETH_SPEED_1000M ? 1000 : speed == ETH_SPEED_100M ? 100 : speed == ETH_SPEED_10M ? 10 : 0;
+    const uint32_t byte_time_ns = ntp_rx_byte_time_ns(speed_mbps);
+    s_eth_byte_time_ns.store(byte_time_ns, std::memory_order_relaxed);
+    if (link_up && byte_time_ns == 0)
+        ESP_LOGW(TAG, "Ethernet link speed unknown: the NTP receive time stamps stay at the start of the frame");
+}
+
 // Ethernet driver events (default event loop task)
 static void ethernet_event_handler(void *, esp_event_base_t, int32_t event, void *event_data)
 {
@@ -9677,6 +9710,7 @@ static void ethernet_event_handler(void *, esp_event_base_t, int32_t event, void
         display_line(1, "Ethernet started");
         break;
     case ETHERNET_EVENT_CONNECTED:
+        update_ethernet_byte_time(true); // first: before an address is set
         s_ethernet_connected.store(true);
         if (s_ipv6_enabled)
         {
@@ -9704,6 +9738,7 @@ static void ethernet_event_handler(void *, esp_event_base_t, int32_t event, void
         if (!s_ethernet_recovery_in_progress.load(std::memory_order_acquire))
             s_last_physical_link_down_us.store(esp_timer_get_time(), std::memory_order_relaxed);
         s_ethernet_connected.store(false);
+        update_ethernet_byte_time(false);
         s_first_ntp_input_us.store(0);
         s_last_ntp_response_us.store(0);
 #if MQTT_ENABLED
@@ -9719,6 +9754,7 @@ static void ethernet_event_handler(void *, esp_event_base_t, int32_t event, void
         break;
     case ETHERNET_EVENT_STOP:
         s_ethernet_connected.store(false);
+        update_ethernet_byte_time(false);
         s_first_ntp_input_us.store(0);
         s_last_ntp_response_us.store(0);
 #if MQTT_ENABLED
@@ -11351,6 +11387,8 @@ static void ntp_server_task(void *parameter)
                     break;
                 }
 
+                // T2 of the socket path: read after the reception, so it is already behind the end of the frame
+                // (no correction as for the hardware time stamp, see ntp_rx_end_of_frame())
                 uint64_t receive_time = get_current_time_in_ntp64_format();
                 if (len < static_cast<int>(NTP_PACKET_SIZE) || len > static_cast<int>(NTP_MAX_PACKET_SIZE))
                 {

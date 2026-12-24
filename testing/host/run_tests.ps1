@@ -107,6 +107,8 @@ $targets = [ordered]@{
         "$here\stubs\host_stubs.c")
     # The estimate of the transmit delay of basic mode NTP answers (the T3 compensation)
     tx_delay_rule_test = @("$here\tx_delay_rule_test.cpp", "$main\custom\tx_delay_rule.cpp")
+    # The receive time stamp of an NTP request at the end of its frame
+    ntp_rx_time_test = @("$here\ntp_rx_time_test.cpp", "$main\custom\ntp_rx_time.cpp")
     # Which PPS edges the clock discipline uses
     pps_edge_gate_test = @("$here\pps_edge_gate_test.cpp", "$main\custom\pps_edge_gate.cpp")
     # The local time of a PPS edge from its capture ticks, with the edge gate: late interrupts during flash writes
@@ -117,7 +119,7 @@ $targets = [ordered]@{
     json_tree_test = @("$here\json_tree_test.cpp", "$main\core\json_tree.cpp", "$cjson\cJSON.c")
 }
 # Test programs without a fuzz target
-$no_fuzz = @('ptp_selection_test', 'mqtt_queue_test', 'ntp_auth_test', 'ptp_auth_test', 'nvs_hash_test', 'record_mark_test', 'nvs_state_test', 'nvs_purge_test', 'json_reply_test', 'tx_delay_rule_test', 'pps_edge_gate_test', 'pps_edge_anchor_test', 'json_tree_test')
+$no_fuzz = @('ptp_selection_test', 'mqtt_queue_test', 'ntp_auth_test', 'ptp_auth_test', 'nvs_hash_test', 'record_mark_test', 'nvs_state_test', 'nvs_purge_test', 'json_reply_test', 'tx_delay_rule_test', 'ntp_rx_time_test', 'pps_edge_gate_test', 'pps_edge_anchor_test', 'json_tree_test')
 # Test programs with TF-PSA-Crypto
 $with_psa = @('radius_test', 'totp_test', 'auth_config_test', 'auth_transfer_test')
 

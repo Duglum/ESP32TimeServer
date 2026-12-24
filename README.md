@@ -138,6 +138,21 @@ A restart by the firmware (from the website, after an update, after a crash or a
 
 ESP-IDF 6.1.1 sets the arbitration mode of the ESP32-P4 caches (ESP-IDF calls it the preload strategy) to a value that Espressif says can livelock the L1 data cache on every chip revision when one core reads the same cached address in a tight loop while the other core misses in the cache ([espressif/esp-idf#19369](https://github.com/espressif/esp-idf/issues/19369), open). The core that misses then gets a Load or Store access fault and the chip restarts (users in the issue found the bus timeout of the core set at such faults; the test board showed the same). It happens at the start, about 0.9 s after a reset, before the time server runs, at a rate that depends on how the code happens to be laid out in memory: measured on the test board (chip v3.2), 0 of 1350 starts of one release image, 20 of 400 of the same image with about 1 KiB of test code added, 15 of 400 of a test image. The same loop runs during every flash write (settings, updates, a core dump), so a fault while the time server is running is possible as well (reported in the issue, not seen here; Espressif: once the system runs the tick interrupt can break the lock, so it is less likely there). The firmware sets the L1 data cache back to 0, the value Espressif calls the safest, right after ESP-IDF sets it, before the second core starts (`main/net/emac_halt.cpp`, builds for chip revision v3.0 and later only; the pre-v3 profile keeps 0 anyway): measured, 0 of 400 starts of the test image that crashed 15 of 400, 0 of 601 starts of the release image with it, and the NTP time path unchanged. Espressif says 0 has some impact on performance and that some applications with a high cache-miss rate may run slower than with the value ESP-IDF sets; the time path was measured unchanged here. The workaround goes when an ESP-IDF release no longer sets the value (Espressif in the open issue: to be fixed in v6.1 and v6.2; ESP-IDF 6.1.1 still sets it).
 
+## Where the NTP and PTP time stamps are taken
+
+The Ethernet MAC stamps a frame at its start, received and sent ones alike. NTP wants a transmit time stamp close to the beginning of the transmission and a receive time stamp close to the end of the reception (RFC 9769, section 1). So the firmware moves the receive time stamp (T2) of an NTP request to the end of its frame: it adds the time of the bytes from the destination MAC address to the end of the UDP datagram, plus 4 bytes of checksum (FCS), at the negotiated link speed (`main/custom/ntp_rx_time.cpp`, idea from Rob's release 4.2.5.2). chrony does the same with its own hardware time stamps. Both directions then contain the time of one whole frame, also when the client's link has another speed than the server's, and the two cancel out in the offset. Firmware before 2026-12-24 sent the start of the frame as T2. Added to T2, calculated:
+
+| Request | 10 Mbit/s | 100 Mbit/s | 1000 Mbit/s |
+|---|---|---|---|
+| IPv4 | 75200 ns | 7520 ns | 752 ns |
+| IPv6 | 91200 ns | 9120 ns | 912 ns |
+| IPv4, signed | 94400 ns | 9440 ns | 944 ns |
+| IPv6, signed | 110400 ns | 11040 ns | 1104 ns |
+
+For a client this lowers the measured delay by that time and moves the measured offset by half of it (IPv4 at 100 Mbit/s: 3.76 us), once, when the firmware is updated. While the link speed is unknown nothing is added.
+
+Not changed: the transmit time stamp (T3) is the start of the frame in interleaved mode and the estimate of it in basic mode (next section); the PTP time stamps stay at the start of the frame in both directions, as IEEE 1588 wants them; the few requests that are answered through the network stack (e.g. broadcasts) get a T2 that is read after the reception.
+
 ## NTP answers while the web page is used
 
 An NTP answer in interleaved mode (RFC 9769, e.g. chrony with `xleave`) carries the hardware transmit time stamp of the earlier answer as its T3 and is not affected by what follows; PTP is not affected either. An answer in basic mode has to carry its T3 before it is sent: the firmware reads the clock right before the transmit call and adds an estimate of the transmit delay (hardware transmit stamp minus that reading), kept separately for IPv4 and IPv6, with and without authentication.
